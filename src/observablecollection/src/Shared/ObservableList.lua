@@ -344,18 +344,37 @@ function ObservableList.InsertAt<T>(self: ObservableList<T>, item: T, index: num
 	self._contents[key] = item
 	self._indexes[key] = index
 
-	local changed = {}
-
 	local n = #self._keyList
-	for i = n, index, -1 do
-		local nextKey = self._keyList[i]
-		self._indexes[nextKey] = i + 1
-		self._keyList[i + 1] = nextKey
-
-		table.insert(changed, {
-			key = nextKey,
-			newIndex = i + 1,
-		})
+	local shiftCount = n - index + 1
+	local changedKeys: { Symbol.Symbol }? = nil
+	local changedIndexes: { number }? = nil
+	local changedCount = 0
+	if shiftCount > 0 then
+		local indexMap = self._indexObservers:GetRawSubscriptionMap()
+		local keyMap = self._keyIndexObservables:GetRawSubscriptionMap()
+		if next(indexMap) ~= nil or next(keyMap) ~= nil then
+			for i = n, index, -1 do
+				local nextKey = self._keyList[i]
+				local newIndex = i + 1
+				self._indexes[nextKey] = newIndex
+				self._keyList[newIndex] = nextKey
+				if indexMap[newIndex] ~= nil or keyMap[nextKey] ~= nil then
+					if changedKeys == nil or changedIndexes == nil then
+						changedKeys = {}
+						changedIndexes = {}
+					end
+					changedCount += 1
+					changedKeys[changedCount] = nextKey
+					changedIndexes[changedCount] = newIndex
+				end
+			end
+		else
+			for i = n, index, -1 do
+				local nextKey = self._keyList[i]
+				self._indexes[nextKey] = i + 1
+				self._keyList[i + 1] = nextKey
+			end
+		end
 	end
 
 	self._keyList[index] = key
@@ -370,10 +389,20 @@ function ObservableList.InsertAt<T>(self: ObservableList<T>, item: T, index: num
 	self._keyIndexObservables:Fire(key, index)
 	self._indexObservers:Fire(index, item)
 
-	for _, data in changed do
-		if self._indexes[data.key] == data.newIndex then
-			self._indexObservers:Fire(data.newIndex, self._contents[data.key])
-			self._keyIndexObservables:Fire(data.key, data.newIndex)
+	if changedKeys and changedIndexes then
+		local indexMap = self._indexObservers:GetRawSubscriptionMap()
+		local keyMap = self._keyIndexObservables:GetRawSubscriptionMap()
+		for i = 1, changedCount do
+			local changedKey = changedKeys[i]
+			local newIndex = changedIndexes[i]
+			if self._indexes[changedKey] == newIndex then
+				if indexMap[newIndex] ~= nil then
+					self._indexObservers:Fire(newIndex, self._contents[changedKey])
+				end
+				if keyMap[changedKey] ~= nil then
+					self._keyIndexObservables:Fire(changedKey, newIndex)
+				end
+			end
 		end
 	end
 
@@ -425,19 +454,37 @@ function ObservableList.RemoveByKey<T>(self: ObservableList<T>, key): T?
 	self._indexes[key] = nil
 	self._contents[key] = nil
 
-	local changed = {}
-
 	-- shift everything down
 	local n = #self._keyList
-	for i = index, n - 1 do
-		local nextKey = self._keyList[i + 1]
-		self._indexes[nextKey] = i
-		self._keyList[i] = nextKey
-
-		table.insert(changed, {
-			key = nextKey,
-			newIndex = i,
-		})
+	local shiftCount = n - index
+	local changedKeys: { Symbol.Symbol }? = nil
+	local changedIndexes: { number }? = nil
+	local changedCount = 0
+	if shiftCount > 0 then
+		local indexMap = self._indexObservers:GetRawSubscriptionMap()
+		local keyMap = self._keyIndexObservables:GetRawSubscriptionMap()
+		if next(indexMap) ~= nil or next(keyMap) ~= nil then
+			for i = index, n - 1 do
+				local nextKey = self._keyList[i + 1]
+				self._indexes[nextKey] = i
+				self._keyList[i] = nextKey
+				if indexMap[i] ~= nil or keyMap[nextKey] ~= nil then
+					if changedKeys == nil or changedIndexes == nil then
+						changedKeys = {}
+						changedIndexes = {}
+					end
+					changedCount += 1
+					changedKeys[changedCount] = nextKey
+					changedIndexes[changedCount] = i
+				end
+			end
+		else
+			for i = index, n - 1 do
+				local nextKey = self._keyList[i + 1]
+				self._indexes[nextKey] = i
+				self._keyList[i] = nextKey
+			end
+		end
 	end
 	self._keyList[n] = nil
 
@@ -453,10 +500,20 @@ function ObservableList.RemoveByKey<T>(self: ObservableList<T>, key): T?
 	self._indexObservers:Fire(n, nil)
 
 	-- Fire off index change on each key list (if the data isn't stale)
-	for _, data in changed do
-		if self._indexes[data.key] == data.newIndex then
-			self._indexObservers:Fire(data.newIndex, self._contents[data.key])
-			self._keyIndexObservables:Fire(data.key, data.newIndex)
+	if changedKeys and changedIndexes then
+		local indexMap = self._indexObservers:GetRawSubscriptionMap()
+		local keyMap = self._keyIndexObservables:GetRawSubscriptionMap()
+		for i = 1, changedCount do
+			local changedKey = changedKeys[i]
+			local newIndex = changedIndexes[i]
+			if self._indexes[changedKey] == newIndex then
+				if indexMap[newIndex] ~= nil then
+					self._indexObservers:Fire(newIndex, self._contents[changedKey])
+				end
+				if keyMap[changedKey] ~= nil then
+					self._keyIndexObservables:Fire(changedKey, newIndex)
+				end
+			end
 		end
 	end
 
