@@ -33,6 +33,28 @@ local function identity(...)
 	return ...
 end
 
+local function subscribeForward(source: any, onFire: any, sub: any)
+	if getmetatable(source) == Observable and getmetatable(sub) == Subscription then
+		local inner = Subscription._newForward(onFire, sub, source._source)
+		local cleanup = source._onSubscribe(inner)
+		if cleanup ~= nil then
+			inner:_assignCleanup(cleanup)
+		end
+		return inner
+	end
+
+	return source:Subscribe(onFire, sub:GetFailComplete())
+end
+
+local function emitPromiseResults(sub: any, ok: boolean, ...)
+	if ok then
+		sub:Fire(...)
+		sub:Complete()
+	else
+		sub:Fail(...)
+	end
+end
+
 --[=[
 	An empty observable that completes immediately
 	@prop EMPTY Observable<()>
@@ -84,7 +106,12 @@ function Rx.pipe(transformers)
 		for key, transformer in transformers do
 			current = transformer(current)
 
-			if not (type(current) == "table" and current.ClassName == "Observable") then
+			if
+				not (
+					type(current) == "table"
+					and (getmetatable(current) == Observable or current.ClassName == "Observable")
+				)
+			then
 				error(
 					string.format(
 						"[Rx.pipe] - Failed to transform %q in pipe, made %q (%s)",
@@ -113,6 +140,18 @@ end
 	@return Observable
 ]=]
 function Rx.of<T...>(...: T...): Observable.Observable<T...>
+	local n = select("#", ...)
+	if n == 0 then
+		return Rx.EMPTY :: any
+	elseif n == 1 then
+		local value = ...
+		return Observable.new(function(sub)
+			sub:Fire(value)
+			sub:Complete()
+			return
+		end)
+	end
+
 	local args = table.pack(...)
 
 	return Observable.new(function(sub)
@@ -213,28 +252,43 @@ function Rx.merge<T...>(observables: { Observable.Observable<T...> }): Observabl
 	assert(type(observables) == "table", "Bad observables")
 
 	local totalCount = 0
+	local onlyObservable: any = nil
 	for _, item in observables do
 		assert(Observable.isObservable(item), "Not an observable")
-		totalCount = totalCount + 1
+		totalCount += 1
+		if totalCount == 1 then
+			onlyObservable = item
+		end
+	end
+
+	if totalCount == 0 then
+		return Rx.NEVER :: any
 	end
 
 	return Observable.new(function(sub)
-		local maid = Maid.new()
 		local pendingCount = totalCount
+		local function onFire(...)
+			sub:Fire(...)
+		end
+		local function onFail(...)
+			pendingCount -= 1
+			sub:Fail(...)
+		end
+		local function onComplete()
+			-- Only complete once all are complete
+			pendingCount -= 1
+			if pendingCount == 0 then
+				sub:Complete()
+			end
+		end
 
+		if totalCount == 1 then
+			return onlyObservable:Subscribe(onFire, onFail, onComplete)
+		end
+
+		local maid = Maid.new()
 		for _, observable: any in observables do
-			maid:GiveTask(observable:Subscribe(function(...)
-				sub:Fire(...)
-			end, function(...)
-				pendingCount = pendingCount - 1
-				sub:Fail(...)
-			end, function()
-				-- Only complete once all are complete
-				pendingCount = pendingCount - 1
-				if pendingCount == 0 then
-					sub:Complete()
-				end
-			end))
+			maid:GiveTask(observable:Subscribe(onFire, onFail, onComplete))
 		end
 
 		return maid
@@ -270,25 +324,12 @@ function Rx.fromPromise<T...>(promise: Promise.Promise<T...>): Observable.Observ
 	return Observable.new(function(sub)
 		-- Save a task.spawn call
 		if not promise:IsPending() then
-			local results = table.pack(promise:GetResults())
-
-			if results[1] then
-				sub:Fire(table.unpack(results, 2, results.n))
-				sub:Complete()
-			else
-				sub:Fail(table.unpack(results, 2, results.n))
-			end
+			emitPromiseResults(sub, promise:GetResults())
+			return nil
 		end
 
 		return task.spawn(function()
-			local results = table.pack(promise:Yield())
-
-			if results[1] then
-				sub:Fire(table.unpack(results, 2, results.n))
-				sub:Complete()
-			else
-				sub:Fail(table.unpack(results, 2, results.n))
-			end
+			emitPromiseResults(sub, promise:Yield())
 		end)
 	end)
 end
@@ -359,6 +400,120 @@ function Rx.start<T...>(callback: () -> T...): Observable.Transformer<T..., T...
 	end
 end
 
+local shareTransformer: Observable.Transformer<...any, ...any> = function(source)
+	assert(Observable.isObservable(source), "Bad observable")
+
+	type SubNode = { sub: Subscription.Subscription<...any>, prev: SubNode?, next: SubNode? }
+	local isConnected = false
+	local currentSub: any = nil
+	local headSub: SubNode? = nil
+	local tailSub: SubNode? = nil
+	local subCount = 0
+
+	local lastFail = UNSET_VALUE
+	local lastComplete = UNSET_VALUE
+
+	local function connectToSourceIfNeeded()
+		if not isConnected then
+			isConnected = true
+			lastFail = UNSET_VALUE
+			lastComplete = UNSET_VALUE
+
+			local futureSub = (source :: any):Subscribe(function(...)
+				local cur = headSub
+				while cur do
+					local nxt = cur.next
+					local sub: any = cur.sub
+					sub:Fire(...)
+					cur = nxt
+				end
+			end, function(...)
+				lastFail = table.pack(...)
+				local cur = headSub
+				while cur do
+					local nxt = cur.next
+					local sub: any = cur.sub
+					sub:Fail(...)
+					cur = nxt
+				end
+			end, function(...)
+				lastComplete = table.pack(...)
+				local cur = headSub
+				while cur do
+					local nxt = cur.next
+					local sub: any = cur.sub
+					sub:Complete(...)
+					cur = nxt
+				end
+			end)
+
+			if isConnected then
+				currentSub = futureSub
+			elseif futureSub then
+				futureSub:Destroy()
+			end
+		end
+	end
+
+	local function disconnectFromSource()
+		isConnected = false
+		if currentSub then
+			local toDestroy = currentSub
+			currentSub = nil
+			toDestroy:Destroy()
+		end
+
+		lastFail = UNSET_VALUE
+		lastComplete = UNSET_VALUE
+	end
+
+	return Observable.new(function(sub)
+		if lastFail ~= UNSET_VALUE then
+			sub:Fail(table.unpack(lastFail, 1, lastFail.n))
+			return
+		end
+
+		if lastComplete ~= UNSET_VALUE then
+			sub:Fail(table.unpack(lastComplete, 1, lastComplete.n))
+			return
+		end
+
+		local node: SubNode = { sub = sub, prev = tailSub, next = nil }
+		if tailSub then
+			tailSub.next = node
+		else
+			headSub = node
+		end
+		tailSub = node
+		subCount += 1
+		connectToSourceIfNeeded()
+
+		local removed = false
+		return function()
+			if removed then
+				return
+			end
+			removed = true
+			local prevNode = node.prev
+			local nextNode = node.next
+			if prevNode then
+				prevNode.next = nextNode
+			else
+				headSub = nextNode
+			end
+			if nextNode then
+				nextNode.prev = prevNode
+			else
+				tailSub = prevNode
+			end
+			subCount -= 1
+			if subCount == 0 then
+				disconnectFromSource()
+			end
+		end
+	end) :: any
+end
+
 --[=[
 	Returns a new Observable that multicasts (shares) the original Observable. As long as there is at least one Subscriber this Observable will be subscribed and emitting data.
 	When all subscribers have unsubscribed it will unsubscribe from the source Observable.
@@ -368,106 +523,7 @@ end
 	@return (source: Observable) -> Observable
 ]=]
 function Rx.share<T...>(): Observable.Transformer<T..., T...>
-	return function(source)
-		local shareMaid = Maid.new()
-		type SubNode = { sub: Subscription.Subscription<T...>, prev: SubNode?, next: SubNode? }
-		local headSub: SubNode? = nil
-		local tailSub: SubNode? = nil
-		local subCount = 0
-
-		local lastFail = UNSET_VALUE
-		local lastComplete = UNSET_VALUE
-
-		local function connectToSourceIfNeeded()
-			if not shareMaid._currentSub then
-				lastFail = UNSET_VALUE
-				lastComplete = UNSET_VALUE
-
-				shareMaid._currentSub = source:Subscribe(function(...)
-					local cur = headSub
-					while cur do
-						local nxt = cur.next
-						local sub: any = cur.sub
-						sub:Fire(...)
-						cur = nxt
-					end
-				end, function(...)
-					lastFail = table.pack(...)
-					local cur = headSub
-					while cur do
-						local nxt = cur.next
-						local sub: any = cur.sub
-						sub:Fail(...)
-						cur = nxt
-					end
-				end, function(...)
-					lastComplete = table.pack(...)
-					local cur = headSub
-					while cur do
-						local nxt = cur.next
-						local sub: any = cur.sub
-						sub:Complete(...)
-						cur = nxt
-					end
-				end)
-			end
-		end
-
-		local function disconnectFromSource()
-			shareMaid._currentSub = nil
-
-			lastFail = UNSET_VALUE
-			lastComplete = UNSET_VALUE
-		end
-
-		assert(Observable.isObservable(source), "Bad observable")
-
-		return Observable.new(function(sub)
-			if lastFail ~= UNSET_VALUE then
-				sub:Fail(table.unpack(lastFail, 1, lastFail.n))
-				return
-			end
-
-			if lastComplete ~= UNSET_VALUE then
-				sub:Fail(table.unpack(lastComplete, 1, lastComplete.n))
-				return
-			end
-
-			local node: SubNode = { sub = sub, prev = tailSub, next = nil }
-			if tailSub then
-				tailSub.next = node
-			else
-				headSub = node
-			end
-			tailSub = node
-			subCount += 1
-			connectToSourceIfNeeded()
-
-			local removed = false
-			return function()
-				if removed then
-					return
-				end
-				removed = true
-				local prevNode = node.prev
-				local nextNode = node.next
-				if prevNode then
-					prevNode.next = nextNode
-				else
-					headSub = nextNode
-				end
-				if nextNode then
-					nextNode.prev = prevNode
-				else
-					tailSub = prevNode
-				end
-				subCount -= 1
-				if subCount == 0 then
-					disconnectFromSource()
-				end
-			end
-		end) :: any
-	end
+	return shareTransformer :: any
 end
 
 --[=[
@@ -484,9 +540,13 @@ function Rx.shareReplay<T...>(bufferSize: number?, windowTimeSeconds: number?): 
 	local maxBufferSize = bufferSize or math.huge
 	local windowTime = windowTimeSeconds or math.huge
 	local hasWindow = windowTime ~= math.huge
+	local isSingleUntimed = maxBufferSize == 1 and not hasWindow
 
 	return function(source)
-		local shareMaid = Maid.new()
+		assert(Observable.isObservable(source), "Bad observable")
+
+		local isConnected = false
+		local currentSub: Subscription.Subscription<any>? = nil
 		type SubNode = { sub: Subscription.Subscription<T...>, prev: SubNode?, next: SubNode? }
 		local headSub: SubNode? = nil
 		local tailSub: SubNode? = nil
@@ -500,6 +560,8 @@ function Rx.shareReplay<T...>(bufferSize: number?, windowTimeSeconds: number?): 
 		local buffer: { Event } = {}
 		local bufHead = 1
 		local bufCount = 0
+		local hasSingle = false
+		local singleValue: any = nil
 		local lastFail = UNSET_VALUE
 		local lastComplete = UNSET_VALUE
 
@@ -536,39 +598,44 @@ function Rx.shareReplay<T...>(bufferSize: number?, windowTimeSeconds: number?): 
 		end
 
 		local function connectToSourceIfNeeded()
-			if not shareMaid._currentSub then
+			if not isConnected then
+				isConnected = true
 				buffer = {}
 				bufHead = 1
 				bufCount = 0
+				hasSingle = false
+				singleValue = nil
 				lastFail = UNSET_VALUE
 				lastComplete = UNSET_VALUE
-				local futureSub: Subscription.Subscription<any>? = nil
-				local alive = true
 
-				shareMaid._currentSub = function()
-					alive = false
-					if futureSub then
-						futureSub:Destroy()
-						futureSub = nil
-					end
-				end
-
-				futureSub = source:Subscribe(function(...)
-					-- Queue before we start, using a dense circular ring buffer for O(1) eviction.
-					local event: any = table.pack(...)
-					if hasWindow then
-						event.timestamp = os.clock()
-					end
-					if bufCount > 0 and bufCount >= maxBufferSize then
-						buffer[bufHead] = event
-						bufHead = if bufHead >= maxBufferSize then 1 else bufHead + 1
-					else
-						bufCount += 1
-						local slot = bufHead + bufCount - 1
-						if slot > maxBufferSize then
-							slot -= maxBufferSize
+				local futureSub = (source :: any):Subscribe(function(...)
+					-- Queue before we start; avoid table.pack for single-value shareReplay(1) without a window.
+					if isSingleUntimed and select("#", ...) == 1 then
+						hasSingle = true
+						singleValue = ...
+						bufHead = 1
+						bufCount = 1
+						if buffer[1] ~= nil then
+							buffer[1] = nil :: any
 						end
-						buffer[slot] = event
+					else
+						hasSingle = false
+						singleValue = nil
+						local event: any = table.pack(...)
+						if hasWindow then
+							event.timestamp = os.clock()
+						end
+						if bufCount > 0 and bufCount >= maxBufferSize then
+							buffer[bufHead] = event
+							bufHead = if bufHead >= maxBufferSize then 1 else bufHead + 1
+						else
+							bufCount += 1
+							local slot = bufHead + bufCount - 1
+							if slot > maxBufferSize then
+								slot -= maxBufferSize
+							end
+							buffer[slot] = event
+						end
 					end
 
 					if subCount == 1 and headSub then
@@ -580,7 +647,7 @@ function Rx.shareReplay<T...>(bufferSize: number?, windowTimeSeconds: number?): 
 						-- Snapshot so removal during emission doesn't affect replay
 						for _, sub: any in snapshotSubs() do
 							if sub:IsPending() then
-								sub:Fire(table.unpack(event, 1, event.n))
+								sub:Fire(...)
 							end
 						end
 					end
@@ -616,27 +683,30 @@ function Rx.shareReplay<T...>(bufferSize: number?, windowTimeSeconds: number?): 
 					end
 				end)
 
-				-- Missed cleanup
-				if not alive then
-					if futureSub then
-						futureSub:Destroy()
-						futureSub = nil
-					end
+				if isConnected then
+					currentSub = futureSub
+				elseif futureSub then
+					futureSub:Destroy()
 				end
 			end
 		end
 
 		local function disconnectFromSource()
-			shareMaid._currentSub = nil
+			isConnected = false
+			if currentSub then
+				local toDestroy = currentSub
+				currentSub = nil
+				toDestroy:Destroy()
+			end
 
 			buffer = {}
 			bufHead = 1
 			bufCount = 0
+			hasSingle = false
+			singleValue = nil
 			lastFail = UNSET_VALUE
 			lastComplete = UNSET_VALUE
 		end
-
-		assert(Observable.isObservable(source), "Bad observable")
 
 		return Observable.new(function(sub)
 			if lastFail ~= UNSET_VALUE then
@@ -659,9 +729,23 @@ function Rx.shareReplay<T...>(bufferSize: number?, windowTimeSeconds: number?): 
 			subCount += 1
 
 			-- Firing could lead to re-entrance. Lets just use the buffer as-is.
-			if bufCount > 0 then
+			if bufCount == 1 then
+				if hasSingle then
+					local value = singleValue
+					sub:Fire(value)
+				else
+					local item = buffer[bufHead]
+					if not hasWindow or (os.clock() - item.timestamp) <= windowTime then
+						if item.n == 1 then
+							sub:Fire((item :: any)[1])
+						else
+							sub:Fire(table.unpack(item :: any, 1, item.n))
+						end
+					end
+				end
+			elseif bufCount > 1 then
 				for _, item in getEventsCopy() do
-					sub:Fire(table.unpack(item, 1, item.n))
+					sub:Fire(table.unpack(item :: any, 1, item.n))
 				end
 			end
 
@@ -694,13 +778,15 @@ function Rx.shareReplay<T...>(bufferSize: number?, windowTimeSeconds: number?): 
 	end
 end
 
+local cacheTransformer = Rx.shareReplay(1)
+
 --[=[
 	Caches the current value
 
 	@return (source: Observable) -> Observable
 ]=]
 function Rx.cache<T...>(): Observable.Transformer<T..., T...>
-	return Rx.shareReplay(1)
+	return cacheTransformer :: any
 end
 
 --[=[
@@ -770,10 +856,10 @@ function Rx.scan<T, U...>(accumulator: (T?, U...) -> T, seed: T?): Observable.Tr
 		return Observable.new(function(sub)
 			local current: T? = seed
 
-			return source:Subscribe(function(...)
+			return subscribeForward(source, function(...)
 				current = accumulator(current, ...)
 				sub:Fire(current)
-			end, sub:GetFailComplete())
+			end, sub)
 		end) :: any
 	end
 end
@@ -798,19 +884,16 @@ function Rx.reduce(reducer, seed)
 		assert(Observable.isObservable(source), "Bad observable")
 
 		return Observable.new(function(sub)
-			local maid = Maid.new()
 			local current = seed
 
-			maid:GiveTask(source:Subscribe(function(...)
+			return source:Subscribe(function(...)
 				current = reducer(current, ...)
 			end, function(...)
 				sub:Fail(...)
 			end, function()
 				-- On complete emit the result.
 				sub:Fire(current)
-			end))
-
-			return maid
+			end)
 		end)
 	end
 end
@@ -834,11 +917,9 @@ function Rx.defaultsTo(value)
 		assert(Observable.isObservable(source), "Bad observable")
 
 		return Observable.new(function(sub)
-			local maid = Maid.new()
-
 			local fired = false
 
-			maid:GiveTask(source:Subscribe(function(...)
+			local sourceSub = source:Subscribe(function(...)
 				fired = true
 				sub:Fire(...)
 			end, function(...)
@@ -853,14 +934,14 @@ function Rx.defaultsTo(value)
 					sub:Fire(value)
 				end
 				sub:Complete(...)
-			end))
+			end)
 
 			if not fired then
 				fired = true
 				sub:Fire(value)
 			end
 
-			return maid
+			return sourceSub
 		end)
 	end
 end
@@ -895,9 +976,7 @@ function Rx.endWith(values)
 		assert(Observable.isObservable(source), "Bad observable")
 
 		return Observable.new(function(sub)
-			local maid = Maid.new()
-
-			maid:GiveTask(source:Subscribe(function(...)
+			return source:Subscribe(function(...)
 				sub:Fire(...)
 			end, function(...)
 				for _, item in values do
@@ -909,9 +988,7 @@ function Rx.endWith(values)
 					sub:Fire(item)
 				end
 				sub:Complete()
-			end))
-
-			return maid
+			end)
 		end)
 	end
 end
@@ -938,13 +1015,31 @@ function Rx.where<T...>(predicate: Predicate<T...>): Observable.Transformer<T...
 		assert(Observable.isObservable(source), "Bad observable")
 
 		return Observable.new(function(sub)
-			return source:Subscribe(function(...)
+			return subscribeForward(source, function(...)
 				if predicate(...) then
 					sub:Fire(...)
 				end
-			end, sub:GetFailComplete())
+			end, sub)
 		end) :: any
 	end
+end
+
+local distinctTransformer: Observable.Transformer<...any, ...any> = function(source)
+	assert(Observable.isObservable(source), "Bad observable")
+
+	return Observable.new(function(sub)
+		local last = UNSET_VALUE
+
+		return subscribeForward(source, function(value)
+			-- TODO: Support tuples
+			if last == value then
+				return
+			end
+
+			last = value
+			sub:Fire(last)
+		end, sub)
+	end) :: any
 end
 
 --[=[
@@ -960,23 +1055,7 @@ end
 	@return (source: Observable<T>) -> Observable<T>
 ]=]
 function Rx.distinct<T...>(): Observable.Transformer<T..., T...>
-	return function(source)
-		assert(Observable.isObservable(source), "Bad observable")
-
-		return Observable.new(function(sub)
-			local last = UNSET_VALUE
-
-			return source:Subscribe(function(value)
-				-- TODO: Support tuples
-				if last == value then
-					return
-				end
-
-				last = value
-				sub:Fire(last)
-			end, sub:GetFailComplete())
-		end) :: any
-	end
+	return distinctTransformer :: any
 end
 
 --[=[
@@ -985,14 +1064,38 @@ end
 	@return (source: Observable<T>) -> Observable<T>
 ]=]
 function Rx.mapTo(...)
+	local n = select("#", ...)
+	if n == 0 then
+		return function(source)
+			assert(Observable.isObservable(source), "Bad observable")
+
+			return Observable.new(function(sub)
+				return subscribeForward(source, function()
+					sub:Fire()
+				end, sub)
+			end)
+		end
+	elseif n == 1 then
+		local value = ...
+		return function(source)
+			assert(Observable.isObservable(source), "Bad observable")
+
+			return Observable.new(function(sub)
+				return subscribeForward(source, function()
+					sub:Fire(value)
+				end, sub)
+			end)
+		end
+	end
+
 	local args = table.pack(...)
 	return function(source)
 		assert(Observable.isObservable(source), "Bad observable")
 
 		return Observable.new(function(sub)
-			return source:Subscribe(function()
+			return subscribeForward(source, function()
 				sub:Fire(table.unpack(args, 1, args.n))
-			end, sub:GetFailComplete())
+			end, sub)
 		end)
 	end
 end
@@ -1020,12 +1123,15 @@ function Rx.map<T..., U...>(project: (T...) -> U...): Observable.Transformer<T..
 		assert(Observable.isObservable(source), "Bad observable")
 
 		return Observable.new(function(sub)
-			return source:Subscribe(function(...)
+			return subscribeForward(source, function(...)
 				sub:Fire(project(...))
-			end, sub:GetFailComplete())
+			end, sub)
 		end) :: any
 	end
 end
+
+local mergeAllTransformer: Observable.Transformer<any, any>? = nil
+local switchAllTransformer: Observable.Transformer<any, any>? = nil
 
 --[=[
 	Merges higher order observables together.
@@ -1044,8 +1150,12 @@ end
 
 	@return (source: Observable<Observable<T>>) -> Observable<T>
 ]=]
+
 function Rx.mergeAll<T...>(): Observable.Transformer<Observable.Observable<T...>, T...>
-	return Rx.flatMap(identity)
+	if not mergeAllTransformer then
+		mergeAllTransformer = Rx.flatMap(identity) :: any
+	end
+	return mergeAllTransformer :: any
 end
 
 --[=[
@@ -1060,7 +1170,10 @@ end
 	@return (source: Observable<Observable<T>>) -> Observable<T>
 ]=]
 function Rx.switchAll<T...>(): Observable.Transformer<Observable.Observable<T...>, T...>
-	return Rx.switchMap(identity)
+	if not switchAllTransformer then
+		switchAllTransformer = Rx.switchMap(identity) :: any
+	end
+	return switchAllTransformer :: any
 end
 
 --[=[
@@ -1238,7 +1351,8 @@ function Rx.switchMap<T..., U...>(project: (T...) -> Observable.Observable<U...>
 		return Observable.new(function(sub: Subscription.Subscription<U...>)
 			local isComplete: boolean = false
 			local insideComplete: boolean = false
-			local insideSubscription: Subscription.Subscription<T...>? = nil
+			local insideSubscription: any = nil
+			local subscribingSub: any = nil
 			local outerIndex: number? = 0
 
 			local function checkComplete()
@@ -1246,6 +1360,52 @@ function Rx.switchMap<T..., U...>(project: (T...) -> Observable.Observable<U...>
 					outerIndex = nil
 					sub:Complete()
 				end
+			end
+
+			local function detachOrDestroyInside()
+				local current = insideSubscription
+				if not current then
+					return
+				end
+				insideSubscription = nil
+				if current == subscribingSub then
+					-- Still executing _onSubscribe synchronously; suppress further callbacks without
+					-- flipping _state to CANCELLED early (which would trigger after-death warnings
+					-- on remaining synchronous emissions) and let the outer frame call :Destroy().
+					current._fireCallback = nil
+					current._failCallback = nil
+					current._completeCallback = nil
+				else
+					current:Destroy()
+				end
+			end
+
+			local function onInnerNext(...: U...)
+				if not outerIndex or not sub:IsPending() then
+					return
+				end
+
+				sub:Fire(...)
+			end
+
+			local function onInnerFail(...)
+				if not outerIndex or not sub:IsPending() then
+					return
+				end
+
+				insideSubscription = nil -- trust subscription to clean itself up
+				outerIndex = nil
+				sub:Fail(...)
+			end
+
+			local function onInnerComplete()
+				if not outerIndex or not sub:IsPending() then
+					return
+				end
+
+				insideSubscription = nil -- trust subscription to clean itself up
+				insideComplete = true
+				checkComplete()
 			end
 
 			local function onNextObservable(...)
@@ -1263,13 +1423,35 @@ function Rx.switchMap<T..., U...>(project: (T...) -> Observable.Observable<U...>
 				outerIndex = index
 
 				-- Cancel previous subscription
-				if insideSubscription then
-					insideSubscription:Destroy()
-					insideSubscription = nil
-				end
+				detachOrDestroyInside()
 
 				if not sub:IsPending() or index ~= outerIndex then
 					-- Cancelling last subscription cancelled us
+					return
+				end
+
+				if getmetatable(observable :: any) == Observable then
+					local innerSub =
+						Subscription.new(onInnerNext, onInnerFail, onInnerComplete, (observable :: any)._source)
+					insideSubscription = innerSub
+
+					local prevSubscribing = subscribingSub
+					subscribingSub = innerSub
+					local cleanup = (observable :: any)._onSubscribe(innerSub)
+					subscribingSub = prevSubscribing
+
+					if cleanup ~= nil then
+						innerSub:_assignCleanup(cleanup)
+					end
+
+					if not sub:IsPending() or index ~= outerIndex then
+						if insideSubscription == innerSub then
+							insideSubscription = nil
+						end
+						innerSub:Destroy()
+					elseif not innerSub:IsPending() and insideSubscription == innerSub then
+						insideSubscription = nil
+					end
 					return
 				end
 
@@ -1322,12 +1504,7 @@ function Rx.switchMap<T..., U...>(project: (T...) -> Observable.Observable<U...>
 
 			return function()
 				outerIndex = nil
-
-				if insideSubscription then
-					insideSubscription:Destroy()
-					insideSubscription = nil
-				end
-
+				detachOrDestroyInside()
 				outerSubscription:Destroy()
 			end
 		end) :: any
@@ -1381,6 +1558,22 @@ end
 	@return Observable
 ]=]
 function Rx.packed<T...>(...: T...): Observable.Observable<T...>
+	local n = select("#", ...)
+	if n == 0 then
+		return Observable.new(function(sub)
+			sub:Fire()
+			sub:Complete()
+			return
+		end) :: any
+	elseif n == 1 then
+		local value = ...
+		return Observable.new(function(sub)
+			sub:Fire(value)
+			sub:Complete()
+			return
+		end) :: any
+	end
+
 	local args = table.pack(...)
 
 	return Observable.new(function(sub)
@@ -1399,13 +1592,13 @@ function Rx.unpacked(observable)
 	assert(Observable.isObservable(observable), "Bad observable")
 
 	return Observable.new(function(sub)
-		return observable:Subscribe(function(value)
+		return subscribeForward(observable, function(value)
 			if type(value) == "table" then
 				sub:Fire(unpack(value))
 			else
 				warn(string.format("[Rx.unpacked] - Observable didn't return a table got type %q", type(value)))
 			end
-		end, sub:GetFailComplete())
+		end, sub)
 	end)
 end
 
@@ -1444,6 +1637,36 @@ function Rx.finalize(finalizerCallback)
 	end
 end
 
+local combineLatestAllTransformer = function(source)
+	assert(Observable.isObservable(source), "Bad observable")
+
+	return Observable.new(function(sub)
+		local observables = {}
+		local maid = Maid.new()
+
+		local alive = true
+		maid:GiveTask(function()
+			alive = false
+		end)
+
+		maid:GiveTask(source:Subscribe(function(value)
+			assert(Observable.isObservable(value))
+
+			table.insert(observables, value)
+		end, function(...)
+			sub:Fail(...)
+		end, function()
+			if not alive then
+				return
+			end
+
+			maid:GiveTask(Rx.combineLatest(observables):Subscribe(sub:GetFireFailComplete()))
+		end))
+
+		return maid
+	end)
+end
+
 --[=[
 	Given an observable that emits observables, emit an
 	observable that once the initial observable completes,
@@ -1455,35 +1678,7 @@ end
 	@return (source: Observable<Observable<T>>) -> Observable<{ T }>
 ]=]
 function Rx.combineLatestAll()
-	return function(source)
-		assert(Observable.isObservable(source), "Bad observable")
-
-		return Observable.new(function(sub)
-			local observables = {}
-			local maid = Maid.new()
-
-			local alive = true
-			maid:GiveTask(function()
-				alive = false
-			end)
-
-			maid:GiveTask(source:Subscribe(function(value)
-				assert(Observable.isObservable(value))
-
-				table.insert(observables, value)
-			end, function(...)
-				sub:Fail(...)
-			end, function()
-				if not alive then
-					return
-				end
-
-				maid:GiveTask(Rx.combineLatest(observables):Subscribe(sub:GetFireFailComplete()))
-			end))
-
-			return maid
-		end)
-	end
+	return combineLatestAllTransformer
 end
 
 --[=[
@@ -1580,14 +1775,24 @@ function Rx.combineLatest<K, V>(observables: Map<K, Observable.Observable<V> | V
 	return Observable.new(function(sub)
 		local unset = 0
 		local latest: Map<K, V> = {}
-		local obsKeys: { K } = {}
-		local obsList: { Observable.Observable<V> } = {}
+		local onlyKey: K = nil :: any
+		local onlyObs: any = nil
+		local obsKeys: { K }? = nil
+		local obsList: { Observable.Observable<V> }? = nil
 
 		for key, value in observables do
 			if Observable.isObservable(value) then
 				unset += 1
-				obsKeys[unset] = key
-				obsList[unset] = value :: any
+				if unset == 1 then
+					onlyKey = key
+					onlyObs = value
+				elseif unset == 2 then
+					obsKeys = { onlyKey, key }
+					obsList = { onlyObs, value :: any }
+				else
+					(obsKeys :: { K })[unset] = key;
+					(obsList :: { Observable.Observable<V> })[unset] = value :: any
+				end
 				latest[key] = UNSET_VALUE
 			else
 				latest[key] = value :: V
@@ -1616,18 +1821,20 @@ function Rx.combineLatest<K, V>(observables: Map<K, Observable.Observable<V> | V
 		end
 
 		if unset == 1 then
-			local onlyKey = obsKeys[1]
-			return (obsList[1] :: any):Subscribe(function(value)
+			return onlyObs:Subscribe(function(value)
 				latest[onlyKey] = value
 				sub:Fire(table.freeze(table.clone(latest)))
 			end, failOnFirst, completeOnAllPendingDone)
 		end
 
-		local maid = Maid.new()
-		for i = 1, unset do
-			local key = obsKeys[i]
-			maid:GiveTask((obsList[i] :: any):Subscribe(function(value)
-				if latest[key] == UNSET_VALUE then
+		local keys = obsKeys :: { K }
+		local list = obsList :: { Observable.Observable<V> }
+		local count = unset
+		local subs: { any } = table.create(count)
+		for i = 1, count do
+			local key = keys[i]
+			subs[i] = (list[i] :: any):Subscribe(function(value)
+				if unset > 0 and latest[key] == UNSET_VALUE then
 					unset -= 1
 				end
 
@@ -1636,10 +1843,20 @@ function Rx.combineLatest<K, V>(observables: Map<K, Observable.Observable<V> | V
 				if unset == 0 then
 					sub:Fire(table.freeze(table.clone(latest)))
 				end
-			end, failOnFirst, completeOnAllPendingDone))
+			end, failOnFirst, completeOnAllPendingDone)
 		end
 
-		return maid
+		return function()
+			for i = 1, #subs do
+				local item = subs[i]
+				subs[i] = nil
+				if type(item) == "table" and getmetatable(item) == Subscription then
+					item:Destroy()
+				elseif item ~= nil then
+					MaidTaskUtils.doTask(item)
+				end
+			end
+		end
 	end) :: any
 end
 
@@ -1655,27 +1872,30 @@ function Rx.combineLatestDefer(observables)
 	assert(type(observables) == "table", "Bad observables")
 
 	return Observable.new(function(sub)
-		local pending = 0
 		local unset = 0
 		local latest: any = {}
+		local obsKeys: { any } = {}
+		local obsList: { any } = {}
 
-		-- Instead of caching this, use extra compute here
 		for key, value in observables do
 			if Observable.isObservable(value) then
-				pending += 1
 				unset += 1
+				obsKeys[unset] = key
+				obsList[unset] = value
 				latest[key] = UNSET_VALUE
 			else
 				latest[key] = value
 			end
 		end
 
-		if pending == 0 then
+		if unset == 0 then
 			sub:Fire(latest)
 			sub:Complete()
 			return
 		end
 
+		local pending = unset
+		local count = unset
 		local maid = Maid.new()
 
 		local function failOnFirst(...)
@@ -1693,29 +1913,28 @@ function Rx.combineLatestDefer(observables)
 		end
 
 		local queueThread: thread? = nil
+		local function flush()
+			queueThread = nil
+			sub:Fire(table.freeze(table.clone(latest)))
+		end
+
 		maid:GiveTask(function()
 			if queueThread then
 				MaidTaskUtils.doTask(queueThread)
 			end
 		end)
 
-		for key, observer in observables do
-			if not Observable.isObservable(observer) then
-				continue
-			end
-
-			maid:GiveTask(observer:Subscribe(function(value)
-				if latest[key] == UNSET_VALUE then
+		for i = 1, count do
+			local key = obsKeys[i]
+			maid:GiveTask(obsList[i]:Subscribe(function(value)
+				if unset > 0 and latest[key] == UNSET_VALUE then
 					unset -= 1
 				end
 
 				latest[key] = value
 
 				if unset == 0 and not queueThread then
-					queueThread = task.defer(function()
-						queueThread = nil
-						sub:Fire(table.freeze(table.clone(latest)))
-					end)
+					queueThread = task.defer(flush)
 				end
 			end, failOnFirst, completeOnAllPendingDone))
 		end
@@ -1755,6 +1974,8 @@ function Rx.using(resourceFactory, observableFactory)
 	end)
 end
 
+local firstTransformer: Observable.Transformer<any, any>? = nil
+
 --[=[
 	Takes the first entry and terminates the observable. Equivalent to the following:
 
@@ -1765,8 +1986,12 @@ end
 	https://reactivex.io/documentation/operators/first.html
 	@return (source: Observable<T>) -> Observable<T>
 ]=]
+
 function Rx.first()
-	return Rx.take(1)
+	if not firstTransformer then
+		firstTransformer = Rx.take(1) :: any
+	end
+	return firstTransformer :: any
 end
 
 --[=[
@@ -1785,26 +2010,30 @@ function Rx.take<T...>(number: number): Observable.Transformer<T..., T...>
 
 		return Observable.new(function(sub)
 			local taken = 0
-			local maid = Maid.new()
+			local innerSub: any = nil
 
-			maid._sub = source:Subscribe(function(...)
+			innerSub = subscribeForward(source, function(...)
 				if taken >= number then
 					warn("[Rx.take] - Still getting values past subscription")
 					return
 				end
 
-				taken = taken + 1
+				taken += 1
 				sub:Fire(...)
 
 				if taken >= number then
 					sub:Complete()
 
 					-- Paranoid disconnect, even though our parent should also disconnect
-					maid._sub = nil
+					if innerSub then
+						local toDestroy = innerSub
+						innerSub = nil
+						toDestroy:Destroy()
+					end
 				end
-			end, sub:GetFailComplete())
+			end, sub)
 
-			return maid
+			return innerSub
 		end) :: any
 	end
 end
@@ -1825,18 +2054,15 @@ function Rx.skip<T...>(toSkip: number): Observable.Transformer<T..., T...>
 
 		return Observable.new(function(sub)
 			local skipped = 0
-			local maid = Maid.new()
 
-			maid:GiveTask(source:Subscribe(function(...)
+			return subscribeForward(source, function(...)
 				if skipped < toSkip then
-					skipped = skipped + 1
+					skipped += 1
 					return
 				end
 
 				sub:Fire(...)
-			end, sub:GetFailComplete()))
-
-			return maid
+			end, sub)
 		end) :: any
 	end
 end
@@ -1853,13 +2079,10 @@ end
 ]=]
 function Rx.defer<T>(observableFactory: () -> Observable.Observable<T>): Observable.Observable<T>
 	return Observable.new(function(sub)
-		local observable
-		local ok, err = pcall(function()
-			observable = observableFactory()
-		end)
+		local ok, observable = pcall(observableFactory)
 
 		if not ok then
-			sub:Fail(err)
+			sub:Fail(observable)
 			return
 		end
 
@@ -1887,14 +2110,14 @@ function Rx.delay<T...>(seconds: number): Observable.Transformer<T..., T...>
 		return Observable.new(function(sub: Subscription.Subscription<T...>)
 			local maid = Maid.new()
 
-			maid:GiveTask(source:Subscribe(function(...)
+			maid:GiveTask(subscribeForward(source, function(...)
 				local args = table.pack(...)
 
 				maid[args] = cancellableDelay(seconds, function()
 					maid[args] = nil
 					sub:Fire(table.unpack(args, 1, args.n))
 				end)
-			end, sub:GetFailComplete()))
+			end, sub))
 
 			return maid
 		end) :: any
@@ -1929,11 +2152,9 @@ function Rx.timer(initialDelaySeconds: number, seconds: number)
 	assert(type(seconds) == "number", "Bad seconds")
 
 	return Observable.new(function(sub)
-		local maid = Maid.new()
-
 		local number = -1
 
-		maid:GiveTask(task.spawn(function()
+		return task.spawn(function()
 			if initialDelaySeconds and initialDelaySeconds > 0 then
 				task.wait(initialDelaySeconds)
 			end
@@ -1943,9 +2164,7 @@ function Rx.timer(initialDelaySeconds: number, seconds: number)
 				sub:Fire(number)
 				task.wait(seconds)
 			end
-		end))
-
-		return maid
+		end)
 	end)
 end
 
@@ -2036,13 +2255,28 @@ function Rx.throttleTime(duration: number, throttleConfig: ThrottledFunction.Thr
 			end, throttleConfig)
 
 			maid:GiveTask(throttledFunction)
-			maid:GiveTask(source:Subscribe(function(...)
+			maid:GiveTask(subscribeForward(source, function(...)
 				throttledFunction:Call(...)
-			end, sub:GetFailComplete()))
+			end, sub))
 
 			return maid
 		end)
 	end
+end
+
+local onlyAfterDeferTransformer = function(observable)
+	return Observable.new(function(sub)
+		local isReady = false
+		task.defer(function()
+			isReady = true
+		end)
+
+		return subscribeForward(observable, function(...)
+			if isReady then
+				sub:Fire(...)
+			end
+		end, sub)
+	end)
 end
 
 --[=[
@@ -2051,20 +2285,66 @@ end
 	@return (source: Observable) -> Observable
 ]=]
 function Rx.onlyAfterDefer()
-	return function(observable)
-		return Observable.new(function(sub)
-			local isReady = false
-			task.defer(function()
-				isReady = true
-			end)
+	return onlyAfterDeferTransformer
+end
 
-			return observable:Subscribe(function(...)
-				if isReady then
-					sub:Fire(...)
+local throttleDeferTransformer: Observable.Transformer<...any, ...any> = function(source)
+	assert(Observable.isObservable(source), "Bad observable")
+
+	return Observable.new(function(sub)
+		local hasQueued = false
+		local isSingle = false
+		local singleValue: any = nil
+		local lastResult: any = nil
+		local currentQueue: thread? = nil
+
+		local function flush()
+			local wasSingle = isSingle
+			local value = singleValue
+			local current = lastResult
+			hasQueued = false
+			isSingle = false
+			singleValue = nil
+			lastResult = nil
+			currentQueue = nil
+
+			if sub:IsPending() then
+				if wasSingle then
+					sub:Fire(value)
+				else
+					sub:Fire(table.unpack(current, 1, current.n))
 				end
-			end, sub:GetFailComplete())
-		end)
-	end
+			end
+		end
+
+		local sourceSub = subscribeForward(source, function(...)
+			if select("#", ...) == 1 then
+				isSingle = true
+				singleValue = ...
+				lastResult = nil
+			else
+				isSingle = false
+				singleValue = nil
+				lastResult = table.pack(...)
+			end
+
+			if hasQueued then
+				return
+			end
+
+			hasQueued = true
+			currentQueue = task.defer(flush)
+		end, sub)
+
+		return function()
+			if currentQueue then
+				task.cancel(currentQueue)
+				currentQueue = nil
+			end
+
+			sourceSub:Destroy()
+		end
+	end) :: any
 end
 
 --[=[
@@ -2078,43 +2358,7 @@ end
 	@return (source: Observable) -> Observable
 ]=]
 function Rx.throttleDefer<T...>(): Observable.Transformer<T..., T...>
-	return function(source)
-		assert(Observable.isObservable(source), "Bad observable")
-
-		return Observable.new(function(sub)
-			local lastResult: any = nil
-			local currentQueue: thread? = nil
-
-			local sourceSub = source:Subscribe(function(...)
-				if lastResult then
-					lastResult = table.pack(...)
-					return
-				end
-
-				lastResult = table.pack(...)
-
-				-- Queue up our result
-				currentQueue = task.defer(function()
-					local current = lastResult
-					lastResult = nil
-					currentQueue = nil
-
-					if sub:IsPending() then
-						sub:Fire(table.unpack(current, 1, current.n))
-					end
-				end)
-			end, sub:GetFailComplete())
-
-			return function()
-				if currentQueue then
-					task.cancel(currentQueue)
-					currentQueue = nil
-				end
-
-				sourceSub:Destroy()
-			end
-		end) :: any
-	end
+	return throttleDeferTransformer :: any
 end
 
 --[=[
@@ -2190,11 +2434,11 @@ function Rx.skipUntil(notifier)
 				taking = true
 			end)
 
-			maid:GiveTask(source:Subscribe(function(...)
+			maid:GiveTask(subscribeForward(source, function(...)
 				if taking then
 					sub:Fire(...)
 				end
-			end, sub:GetFailComplete()))
+			end, sub))
 
 			return maid
 		end)
@@ -2219,7 +2463,7 @@ function Rx.skipWhile(predicate)
 			local skipping = true
 			local index = 0
 
-			return source:Subscribe(function(...)
+			return subscribeForward(source, function(...)
 				if not skipping then
 					sub:Fire(...)
 					return
@@ -2228,7 +2472,7 @@ function Rx.skipWhile(predicate)
 				index += 1
 
 				skipping = predicate(index, ...)
-			end, sub:GetFailComplete())
+			end, sub)
 		end)
 	end
 end
@@ -2250,7 +2494,7 @@ function Rx.takeWhile(predicate)
 		return Observable.new(function(sub)
 			local index = 0
 
-			return source:Subscribe(function(...)
+			return subscribeForward(source, function(...)
 				index += 1
 
 				if predicate(index, ...) then
@@ -2258,7 +2502,7 @@ function Rx.takeWhile(predicate)
 				else
 					sub:Complete()
 				end
-			end, sub:GetFailComplete())
+			end, sub)
 		end)
 	end
 end

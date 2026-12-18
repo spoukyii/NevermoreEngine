@@ -27,12 +27,17 @@ local MaidTaskUtils = {}
 	@return boolean
 ]=]
 function MaidTaskUtils.isValidTask(job: any): boolean
-	local jobType = typeof(job)
-	return jobType == "function"
-		or jobType == "thread"
-		or jobType == "RBXScriptConnection"
-		or jobType == "Instance"
-		or (jobType == "table" and type(job.Destroy) == "function")
+	local jobType = type(job)
+	if jobType == "function" or jobType == "thread" then
+		return true
+	elseif jobType == "table" then
+		return type(job.Destroy) == "function"
+	elseif jobType == "userdata" then
+		local rbxType = typeof(job)
+		return rbxType == "RBXScriptConnection" or rbxType == "Instance"
+	end
+
+	return false
 end
 
 --[=[
@@ -41,29 +46,31 @@ end
 	@param job MaidTask -- Task to execute
 ]=]
 function MaidTaskUtils.doTask(job: MaidTask): ()
-	if typeof(job) == "function" then
+	local jobType = type(job)
+	if jobType == "function" then
 		(job :: any)()
-	elseif typeof(job) == "table" then
-		if type(job.Destroy) == "function" then
-			job:Destroy()
+	elseif jobType == "table" then
+		if type((job :: any).Destroy) == "function" then
+			(job :: any):Destroy()
 		end
-	elseif typeof(job) == "Instance" then
-		job:Destroy()
-	elseif typeof(job) == "thread" then
+	elseif jobType == "thread" then
 		local cancelled
 		if coroutine.running() ~= job then
-			cancelled = pcall(function()
-				task.cancel(job)
-			end)
+			cancelled = pcall(task.cancel, job)
 		end
 
 		if not cancelled then
-			task.defer(function()
-				task.cancel(job)
-			end)
+			task.defer(task.cancel, job)
 		end
-	elseif typeof(job) == "RBXScriptConnection" then
-		job:Disconnect()
+	elseif jobType == "userdata" then
+		local rbxType = typeof(job)
+		if rbxType == "Instance" then
+			(job :: any):Destroy()
+		elseif rbxType == "RBXScriptConnection" then
+			(job :: any):Disconnect()
+		else
+			error(string.format("[MaidTaskUtils.doTask] - Bad job of type %q", rbxType))
+		end
 	else
 		error(string.format("[MaidTaskUtils.doTask] - Bad job of type %q", typeof(job)))
 	end
@@ -86,9 +93,7 @@ function MaidTaskUtils.delayed(time: number, job: MaidTask): () -> ()
 	assert(MaidTaskUtils.isValidTask(job), "Bad job")
 
 	return function(): ()
-		task.delay(time, function()
-			MaidTaskUtils.doTask(job)
-		end)
+		task.delay(time, MaidTaskUtils.doTask, job)
 	end
 end
 

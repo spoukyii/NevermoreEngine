@@ -47,6 +47,7 @@
 local require = require(script.Parent.loader).load(script)
 
 local EventHandlerUtils = require("EventHandlerUtils")
+local fireEvent = EventHandlerUtils.fire
 
 --[=[
 	A connection to a signal.
@@ -255,7 +256,7 @@ function Signal.Fire<T...>(self: Signal<T...>, ...: T...): ()
 		local nextNode = rawget(connection, "_next")
 
 		if rawget(connection, "_prev") ~= nil then -- isConnected
-			EventHandlerUtils.fire(connection._memoryCategory, connection._fn, ...)
+			fireEvent(connection._memoryCategory, connection._fn, ...)
 
 			-- A still-connected node's _next reflects any unlinking the handler did. A node the handler
 			-- disconnected has been cleared, so fall back to the next node captured before the call.

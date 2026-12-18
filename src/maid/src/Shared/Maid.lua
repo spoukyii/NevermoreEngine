@@ -252,6 +252,9 @@ end
 ]]
 function Maid.DoCleaning(self: Maid)
 	local tasks = self._tasks
+	if next(tasks) == nil then
+		return
+	end
 
 	-- Disconnect all events first as we know this is safe
 	for index, job in tasks do

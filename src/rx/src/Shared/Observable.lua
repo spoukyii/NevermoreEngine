@@ -86,6 +86,12 @@ export type Observable<T...> = typeof(setmetatable(
 	@return boolean
 ]=]
 function Observable.isObservable(item: any): boolean
+	if type(item) ~= "table" then
+		return false
+	end
+	if getmetatable(item) == Observable then
+		return true
+	end
 	return DuckTypeUtils.isImplementation(Observable, item)
 end
 
@@ -175,8 +181,10 @@ function Observable.Subscribe<T...>(
 	completeCallback: Subscription.CompleteCallback?
 ): Subscription.Subscription<T...>
 	local sub = Subscription.new(fireCallback, failCallback, completeCallback, self._source)
-
-	sub:_assignCleanup(self._onSubscribe(sub))
+	local cleanup = self._onSubscribe(sub)
+	if cleanup ~= nil then
+		sub:_assignCleanup(cleanup)
+	end
 
 	return sub :: any
 end

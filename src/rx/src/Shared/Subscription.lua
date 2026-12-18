@@ -38,6 +38,7 @@ export type Subscription<T...> = typeof(setmetatable(
 		_fireCallback: FireCallback<T...>?,
 		_failCallback: FailCallback?,
 		_completeCallback: CompleteCallback?,
+		_forwardSub: Subscription<...any>?,
 		_fireCountAfterDeath: number?,
 		_source: string?,
 		_observableSource: string?,
@@ -52,12 +53,24 @@ export type SubscriptionStateTypes = {
 	CANCELLED: "cancelled",
 }
 
-local SubscriptionStateTypes: SubscriptionStateTypes = table.freeze({
-	PENDING = "pending",
-	FAILED = "failed",
-	COMPLETE = "complete",
-	CANCELLED = "cancelled",
-} :: SubscriptionStateTypes)
+local STATE_PENDING: SubscriptionState = "pending"
+local STATE_FAILED: SubscriptionState = "failed"
+local STATE_COMPLETE: SubscriptionState = "complete"
+local STATE_CANCELLED: SubscriptionState = "cancelled"
+
+local function runCleanupTask(cleanupTask: any)
+	local taskType = type(cleanupTask)
+	if taskType == "function" then
+		cleanupTask()
+	elseif taskType == "table" then
+		local destroy = cleanupTask.Destroy
+		if type(destroy) == "function" then
+			destroy(cleanupTask)
+		end
+	elseif MaidTaskUtils.isValidTask(cleanupTask) then
+		MaidTaskUtils.doTask(cleanupTask)
+	end
+end
 
 --[=[
 	Constructs a new Subscription
@@ -79,7 +92,7 @@ function Subscription.new<T...>(
 	assert(type(completeCallback) == "function" or completeCallback == nil, "Bad completeCallback")
 
 	return setmetatable({
-		_state = SubscriptionStateTypes.PENDING,
+		_state = STATE_PENDING,
 		_source = if ENABLE_STACK_TRACING then debug.traceback("Subscription.new()", 3) else nil,
 		_observableSource = observableSource,
 		_fireCallback = fireCallback,
@@ -89,16 +102,38 @@ function Subscription.new<T...>(
 end
 
 --[=[
+	Constructs a child subscription whose Fail/Complete signals forward directly to `forwardSub`,
+	avoiding allocating the two wrapper closures from `GetFailComplete()` on operator pipelines.
+
+	@private
+]=]
+function Subscription._newForward<T...>(
+	fireCallback: FireCallback<T...>?,
+	forwardSub: Subscription<...any>,
+	observableSource: string?
+): Subscription<T...>
+	return setmetatable({
+		_state = STATE_PENDING,
+		_source = if ENABLE_STACK_TRACING then debug.traceback("Subscription.new()", 3) else nil,
+		_observableSource = observableSource,
+		_fireCallback = fireCallback,
+		_forwardSub = forwardSub,
+	}, Subscription)
+end
+
+--[=[
 	Fires the subscription
 
 	@param ... any
 ]=]
 function Subscription.Fire<T...>(self: Subscription<T...>, ...: T...)
-	if self._state == SubscriptionStateTypes.PENDING then
-		if self._fireCallback then
-			self._fireCallback(...)
+	local state = self._state
+	if state == STATE_PENDING then
+		local fireCallback = self._fireCallback
+		if fireCallback then
+			fireCallback(...)
 		end
-	elseif self._state == SubscriptionStateTypes.CANCELLED then
+	elseif state == STATE_CANCELLED then
 		if self._fireCountAfterDeath then
 			self._fireCountAfterDeath += 1
 		else
@@ -130,14 +165,17 @@ end
 	@param ... any
 ]=]
 function Subscription.Fail<T...>(self: Subscription<T...>, ...: any)
-	if self._state ~= SubscriptionStateTypes.PENDING then
+	if self._state ~= STATE_PENDING then
 		return
 	end
 
-	self._state = SubscriptionStateTypes.FAILED
+	self._state = STATE_FAILED
 
-	if self._failCallback then
-		self._failCallback(...)
+	local failCallback = self._failCallback
+	if failCallback then
+		failCallback(...)
+	elseif self._forwardSub then
+		self._forwardSub:Fail(...)
 	end
 
 	self:_doCleanup()
@@ -205,13 +243,16 @@ end
 	@param ... any
 ]=]
 function Subscription.Complete<T...>(self: Subscription<T...>, ...)
-	if self._state ~= SubscriptionStateTypes.PENDING then
+	if self._state ~= STATE_PENDING then
 		return
 	end
 
-	self._state = SubscriptionStateTypes.COMPLETE
-	if self._completeCallback then
-		self._completeCallback(...)
+	self._state = STATE_COMPLETE
+	local completeCallback = self._completeCallback
+	if completeCallback then
+		completeCallback(...)
+	elseif self._forwardSub then
+		self._forwardSub:Complete(...)
 	end
 
 	self:_doCleanup()
@@ -222,20 +263,31 @@ end
 	@return boolean
 ]=]
 function Subscription.IsPending<T...>(self: Subscription<T...>): boolean
-	return self._state == SubscriptionStateTypes.PENDING
+	return self._state == STATE_PENDING
 end
 
 function Subscription._assignCleanup<T...>(self: Subscription<T...>, cleanupTask: MaidTaskUtils.MaidTask?)
 	assert(self._cleanupTask == nil, "Already have _cleanupTask")
 
-	if MaidTaskUtils.isValidTask(cleanupTask) then
-		if self._state ~= SubscriptionStateTypes.PENDING then
-			MaidTaskUtils.doTask(cleanupTask)
+	if cleanupTask == nil then
+		return
+	end
+
+	local taskType = type(cleanupTask)
+	local isValid = taskType == "function"
+		or (taskType == "table" and (getmetatable(cleanupTask :: any) == Subscription or type(
+			(cleanupTask :: any).Destroy
+		) == "function"))
+		or MaidTaskUtils.isValidTask(cleanupTask)
+
+	if isValid then
+		if self._state ~= STATE_PENDING then
+			runCleanupTask(cleanupTask)
 			return
 		end
 
 		self._cleanupTask = cleanupTask
-	elseif cleanupTask ~= nil then
+	else
 		error("Bad cleanup cleanupTask")
 	end
 end
@@ -246,14 +298,13 @@ function Subscription._doCleanup<T...>(self: Subscription<T...>)
 		self._cleanupTask = nil
 
 		-- The validity can change
-		if MaidTaskUtils.isValidTask(cleanupTask) then
-			MaidTaskUtils.doTask(cleanupTask)
-		end
+		runCleanupTask(cleanupTask)
 	end
 
 	self._fireCallback = nil
 	self._failCallback = nil
 	self._completeCallback = nil
+	self._forwardSub = nil
 end
 
 --[=[
@@ -265,8 +316,8 @@ end
 	:::
 ]=]
 function Subscription.Destroy<T...>(self: Subscription<T...>)
-	if self._state == SubscriptionStateTypes.PENDING then
-		self._state = SubscriptionStateTypes.CANCELLED
+	if self._state == STATE_PENDING then
+		self._state = STATE_CANCELLED
 	end
 
 	self:_doCleanup()

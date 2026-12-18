@@ -12,6 +12,21 @@ local Table = require("Table")
 
 local BrioUtils = {}
 
+local function linkLifetime(parentBrio: Brio.Brio<...any>, childBrio: Brio.Brio<...any>)
+	local parentConn
+	local childConn
+	parentConn = parentBrio:GetDiedSignal():Connect(function()
+		parentConn:Disconnect()
+		childConn:Disconnect()
+		childBrio:Kill()
+	end)
+
+	childConn = childBrio:GetDiedSignal():Connect(function()
+		childConn:Disconnect()
+		parentConn:Disconnect()
+	end)
+end
+
 --[=[
 	Clones a brio, such that it may be killed without affecting the original
 	brio.
@@ -27,20 +42,7 @@ function BrioUtils.clone<T...>(brio: Brio.Brio<T...>): Brio.Brio<T...>
 	end
 
 	local newBrio = Brio.new(brio:GetValue())
-
-	local connection
-	local otherConnection
-	connection = brio:GetDiedSignal():Connect(function()
-		connection:Disconnect()
-		otherConnection:Disconnect()
-		newBrio:Kill()
-	end)
-
-	otherConnection = newBrio:GetDiedSignal():Connect(function()
-		otherConnection:Disconnect()
-		connection:Disconnect()
-	end)
-
+	linkLifetime(brio, newBrio)
 	return newBrio
 end
 
@@ -111,22 +113,58 @@ end
 	@return Brio<U>
 ]=]
 function BrioUtils.first<T..., U...>(brios: { Brio.Brio<T...> }, ...: U...): Brio.Brio<U...>
+	local aliveCount = 0
+	local firstBrio: Brio.Brio<T...>? = nil
+	local secondBrio: Brio.Brio<T...>? = nil
+
 	for _, brio: any in brios do
 		if Brio.isBrio(brio) then
 			if brio:IsDead() then
 				return Brio.DEAD :: any
 			end
+			aliveCount += 1
+			if aliveCount == 1 then
+				firstBrio = brio
+			elseif aliveCount == 2 then
+				secondBrio = brio
+			end
 		end
 	end
 
-	local maid = Maid.new()
 	local topBrio = Brio.new(...)
+	if aliveCount == 0 then
+		return topBrio
+	elseif aliveCount == 1 then
+		linkLifetime(firstBrio :: any, topBrio)
+		return topBrio
+	elseif aliveCount == 2 then
+		local conn1
+		local conn2
+		local topConn
+		local function killTop()
+			conn1:Disconnect()
+			conn2:Disconnect()
+			topConn:Disconnect()
+			topBrio:Kill()
+		end
+		conn1 = (firstBrio :: any):GetDiedSignal():Connect(killTop)
+		conn2 = (secondBrio :: any):GetDiedSignal():Connect(killTop)
+		topConn = topBrio:GetDiedSignal():Connect(function()
+			topConn:Disconnect()
+			conn1:Disconnect()
+			conn2:Disconnect()
+		end)
+		return topBrio
+	end
+
+	local maid = Maid.new()
+	local function killTop()
+		topBrio:Kill()
+	end
 
 	for _, brio: any in brios do
 		if Brio.isBrio(brio) then
-			maid:GiveTask(brio:GetDiedSignal():Connect(function()
-				topBrio:Kill()
-			end))
+			maid:GiveTask(brio:GetDiedSignal():Connect(killTop))
 		end
 	end
 
@@ -154,11 +192,7 @@ function BrioUtils.withOtherValues<T..., U...>(brio: Brio.Brio<T...>, ...: U...)
 	end
 
 	local newBrio = Brio.new(...)
-
-	newBrio:ToMaid():GiveTask(brio:GetDiedSignal():Connect(function()
-		newBrio:Kill()
-	end))
-
+	linkLifetime(brio, newBrio)
 	return newBrio
 end
 
@@ -176,26 +210,27 @@ function BrioUtils.extend(brio, ...)
 	end
 
 	local values = brio:GetPackedValues()
-	local current = {}
-	for i = 1, values.n do
-		current[i] = values[i]
+	local valuesCount = values.n
+	local otherCount = select("#", ...)
+	local newBrio
+	if otherCount == 0 then
+		newBrio = Brio.new(unpack(values, 1, valuesCount))
+	elseif valuesCount == 1 and otherCount == 1 then
+		newBrio = Brio.new(values[1], ...)
+	else
+		local total = valuesCount + otherCount
+		local current = table.create(total)
+		for i = 1, valuesCount do
+			current[i] = values[i]
+		end
+		local otherValues = table.pack(...)
+		for i = 1, otherCount do
+			current[valuesCount + i] = otherValues[i]
+		end
+		newBrio = Brio.new(unpack(current, 1, total))
 	end
-	local otherValues = table.pack(...)
-	for i = 1, otherValues.n do
-		current[values.n + i] = otherValues[i]
-	end
 
-	local maid = Maid.new()
-	local newBrio = Brio.new(unpack(current, 1, values.n + otherValues.n))
-
-	maid:GiveTask(brio:GetDiedSignal():Connect(function()
-		newBrio:Kill()
-	end))
-
-	maid:GiveTask(newBrio:GetDiedSignal():Connect(function()
-		maid:DoCleaning()
-	end))
-
+	linkLifetime(brio, newBrio)
 	return newBrio
 end
 
@@ -214,26 +249,27 @@ function BrioUtils.prepend(brio, ...)
 	end
 
 	local values = brio:GetPackedValues()
-	local current = {}
-	local otherValues = table.pack(...)
-	for i = 1, otherValues.n do
-		current[i] = otherValues[i]
+	local valuesCount = values.n
+	local otherCount = select("#", ...)
+	local newBrio
+	if otherCount == 0 then
+		newBrio = Brio.new(unpack(values, 1, valuesCount))
+	elseif valuesCount == 0 then
+		newBrio = Brio.new(...)
+	else
+		local total = valuesCount + otherCount
+		local current = table.create(total)
+		local otherValues = table.pack(...)
+		for i = 1, otherCount do
+			current[i] = otherValues[i]
+		end
+		for i = 1, valuesCount do
+			current[otherCount + i] = values[i]
+		end
+		newBrio = Brio.new(unpack(current, 1, total))
 	end
-	for i = 1, values.n do
-		current[otherValues.n + i] = values[i]
-	end
 
-	local maid = Maid.new()
-	local newBrio = Brio.new(unpack(current, 1, values.n + otherValues.n))
-
-	maid:GiveTask(brio:GetDiedSignal():Connect(function()
-		newBrio:Kill()
-	end))
-
-	maid:GiveTask(newBrio:GetDiedSignal():Connect(function()
-		maid:DoCleaning()
-	end))
-
+	linkLifetime(brio, newBrio)
 	return newBrio
 end
 

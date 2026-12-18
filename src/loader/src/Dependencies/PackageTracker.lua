@@ -33,25 +33,37 @@ export type PackageTracker = typeof(setmetatable(
 		_subpackagesMap: { [string]: Instance },
 		_subpackagesTrackerList: { PackageTracker },
 		_packageModuleScriptMap: { [string]: ModuleScriptInfo },
+		_subpackageModuleIndex: { [string]: ModuleScriptInfo }?,
+		_dependentCounts: { [PackageTracker]: number }?,
 	},
 	{} :: typeof({ __index = PackageTracker })
 ))
+
+local SUBPACKAGE_INDEX_THRESHOLD = 3
+
+local function invalidateDependents(self: PackageTracker)
+	local dependents = self._dependentCounts
+	if dependents then
+		for dependent in dependents do
+			dependent._subpackageModuleIndex = nil
+		end
+	end
+end
 
 function PackageTracker.new(packageTrackerProvider: PackageTrackerProvider, packageRoot: Instance): PackageTracker
 	assert(packageTrackerProvider, "No packageTrackerProvider")
 	assert(typeof(packageRoot) == "Instance", "Bad packageRoot")
 
-	local self = setmetatable({}, PackageTracker)
-	self._maid = Maid.new()
-
-	self._packageTrackerProvider = assert(packageTrackerProvider, "No packageTrackerProvider")
-	self._packageRoot = assert(packageRoot, "No packageRoot")
-
-	self._subpackagesMap = {} :: { [string]: Instance }
-	self._subpackagesTrackerList = {} :: { PackageTracker }
-	self._packageModuleScriptMap = {} :: { [string]: ModuleScriptInfo }
-
-	return self
+	return setmetatable({
+		_maid = Maid.new(),
+		_packageTrackerProvider = packageTrackerProvider,
+		_packageRoot = packageRoot,
+		_subpackagesMap = {} :: { [string]: Instance },
+		_subpackagesTrackerList = {} :: { PackageTracker },
+		_packageModuleScriptMap = {} :: { [string]: ModuleScriptInfo },
+		_subpackageModuleIndex = nil :: { [string]: ModuleScriptInfo }?,
+		_dependentCounts = nil :: { [PackageTracker]: number }?,
+	}, PackageTracker)
 end
 
 function PackageTracker.StartTracking(self: PackageTracker)
@@ -69,27 +81,61 @@ function PackageTracker.StartTracking(self: PackageTracker)
 	end
 end
 
+local function findAllowed(found: ModuleScriptInfo?, replicationType: ReplicationType.ReplicationType): ModuleScript?
+	if found and ReplicationTypeUtils.isAllowed(found.replicationType, replicationType) then
+		return found.moduleScript
+	end
+
+	return nil
+end
+
 function PackageTracker.ResolveDependency(
 	self: PackageTracker,
 	request: string,
 	replicationType: ReplicationType.ReplicationType
 ): ModuleScript?
-	local packageModuleScript = self:FindPackageModuleScript(request, replicationType)
+	assert(type(request) == "string", "Bad request")
+	assert(ReplicationTypeUtils.isReplicationType(replicationType), "Bad replicationType")
+
+	local packageModuleScript = findAllowed(self._packageModuleScriptMap[request], replicationType)
 	if packageModuleScript then
 		return packageModuleScript
 	end
 
-	local subpackageModuleScript = self:FindSubpackageModuleScript(request, replicationType)
+	local subpackageModuleScript = self:_findSubpackageModuleScript(request, replicationType)
 	if subpackageModuleScript then
 		return subpackageModuleScript
 	end
 
-	local parentModuleScript = self:FindImplicitParentModuleScript(request, replicationType)
-	if parentModuleScript then
-		return parentModuleScript
-	end
+	return self:_findImplicitParentModuleScript(request, replicationType)
+end
 
-	return nil
+function PackageTracker._findImplicitParentModuleScript(
+	self: PackageTracker,
+	request: string,
+	replicationType: ReplicationType.ReplicationType
+): ModuleScript?
+	local provider = self._packageTrackerProvider
+	local current: PackageTracker = self
+
+	while true do
+		local packageRootParent = current._packageRoot.Parent
+		if not packageRootParent then
+			return nil
+		end
+
+		local parentProvider = provider:FindPackageTracker(packageRootParent)
+		if not parentProvider then
+			return nil
+		end
+
+		local subpackageModuleScript = parentProvider:_findSubpackageModuleScript(request, replicationType)
+		if subpackageModuleScript then
+			return subpackageModuleScript
+		end
+
+		current = parentProvider
+	end
 end
 
 function PackageTracker.FindImplicitParentModuleScript(
@@ -100,24 +146,7 @@ function PackageTracker.FindImplicitParentModuleScript(
 	assert(type(request) == "string", "Bad request")
 	assert(ReplicationTypeUtils.isReplicationType(replicationType), "Bad replicationType")
 
-	-- Implicit dependencies
-	local packageRootParent = self._packageRoot.Parent
-	if not packageRootParent then
-		return nil
-	end
-
-	local parentProvider = self._packageTrackerProvider:FindPackageTracker(packageRootParent)
-	if not parentProvider then
-		return nil
-	end
-
-	-- Check parent provider for implicit dependency
-	local subpackageModuleScript = parentProvider:FindSubpackageModuleScript(request, replicationType)
-	if subpackageModuleScript then
-		return subpackageModuleScript
-	end
-
-	return parentProvider:FindImplicitParentModuleScript(request, replicationType) :: ModuleScript?
+	return self:_findImplicitParentModuleScript(request, replicationType)
 end
 
 function PackageTracker.FindPackageModuleScript(
@@ -128,17 +157,43 @@ function PackageTracker.FindPackageModuleScript(
 	assert(type(moduleScriptName) == "string", "Bad moduleScriptName")
 	assert(ReplicationTypeUtils.isReplicationType(replicationType), "Bad replicationType")
 
-	local found = self._packageModuleScriptMap[moduleScriptName]
+	return findAllowed(self._packageModuleScriptMap[moduleScriptName], replicationType)
+end
 
-	if found then
-		if ReplicationTypeUtils.isAllowed(found.replicationType, replicationType) then
-			return found.moduleScript
-		else
-			return nil
-		end
-	else
+function PackageTracker._findSubpackageModuleScript(
+	self: PackageTracker,
+	moduleScriptName: string,
+	replicationType: ReplicationType.ReplicationType
+): ModuleScript?
+	local list = self._subpackagesTrackerList
+	local count = #list
+	if count == 0 then
 		return nil
 	end
+
+	if count < SUBPACKAGE_INDEX_THRESHOLD then
+		for i = 1, count do
+			local found = list[i]._packageModuleScriptMap[moduleScriptName]
+			if found then
+				return findAllowed(found, replicationType)
+			end
+		end
+		return nil
+	end
+
+	local index = self._subpackageModuleIndex
+	if not index then
+		index = {}
+		-- Walk backwards so earlier entries in _subpackagesTrackerList win on duplicate names.
+		for i = count, 1, -1 do
+			for name, info in list[i]._packageModuleScriptMap do
+				index[name] = info
+			end
+		end
+		self._subpackageModuleIndex = index
+	end
+
+	return findAllowed(index[moduleScriptName], replicationType)
 end
 
 function PackageTracker.FindSubpackageModuleScript(
@@ -149,18 +204,7 @@ function PackageTracker.FindSubpackageModuleScript(
 	assert(type(moduleScriptName) == "string", "Bad moduleScriptName")
 	assert(ReplicationTypeUtils.isReplicationType(replicationType), "Bad replicationType")
 
-	for _, packageTracker in self._subpackagesTrackerList do
-		local found = packageTracker._packageModuleScriptMap[moduleScriptName]
-		if found then
-			if ReplicationTypeUtils.isAllowed(found.replicationType, replicationType) then
-				return found.moduleScript
-			else
-				return nil
-			end
-		end
-	end
-
-	return nil
+	return self:_findSubpackageModuleScript(moduleScriptName, replicationType)
 end
 
 function PackageTracker._trackChildrenAndReplicationType(
@@ -246,19 +290,33 @@ function PackageTracker._trackFolder(
 	assert(ReplicationTypeUtils.isReplicationType(ancestorReplicationType), "Bad ancestorReplicationType")
 
 	local maid = Maid.new()
+	local isNodeModules = child.Name == "node_modules"
+	local lastReplicationType: ReplicationType.ReplicationType = if isNodeModules
+		then ancestorReplicationType
+		else ReplicationTypeUtils.getFolderReplicationType(child.Name, ancestorReplicationType)
 
 	maid:GiveTask(child:GetPropertyChangedSignal("Name"):Connect(function()
-		if child.Name == "node_modules" then
-			maid._current = self:_trackMainNodeModuleFolder(child)
+		local name = child.Name
+		if name == "node_modules" then
+			if not isNodeModules then
+				isNodeModules = true
+				maid._current = self:_trackMainNodeModuleFolder(child)
+			end
 		else
-			maid._current = self:_trackChildrenAndReplicationType(child, ancestorReplicationType)
+			local newReplicationType: ReplicationType.ReplicationType =
+				ReplicationTypeUtils.getFolderReplicationType(name, ancestorReplicationType)
+			if isNodeModules or newReplicationType ~= lastReplicationType then
+				isNodeModules = false
+				lastReplicationType = newReplicationType
+				maid._current = self:_trackChildren(child, newReplicationType)
+			end
 		end
 	end))
 
-	if child.Name == "node_modules" then
+	if isNodeModules then
 		maid._current = self:_trackMainNodeModuleFolder(child)
 	else
-		maid._current = self:_trackChildrenAndReplicationType(child, ancestorReplicationType)
+		maid._current = self:_trackChildren(child, lastReplicationType)
 	end
 
 	return maid
@@ -273,17 +331,44 @@ function PackageTracker._trackModuleScript(
 	assert(ReplicationTypeUtils.isReplicationType(ancestorReplicationType), "Bad ancestorReplicationType")
 
 	local maid = Maid.new()
+	local currentName: string? = nil
+	local currentData: ModuleScriptInfo? = nil
+	local moduleMap = self._packageModuleScriptMap
+
+	local function removeCurrent()
+		if currentName ~= nil then
+			if moduleMap[currentName] == currentData then
+				moduleMap[currentName] = nil
+				invalidateDependents(self)
+			end
+			currentName = nil
+			currentData = nil
+		end
+	end
 
 	local function update()
+		removeCurrent()
+
 		if child.Archivable then
-			maid._current = self:_storeModuleScript(child.Name, child, ancestorReplicationType)
-		else
-			maid._current = nil
+			local moduleScriptName = child.Name
+			if moduleMap[moduleScriptName] then
+				warn(string.format("[PackageTracker] - Overwriting moduleScript with name %q", moduleScriptName))
+			end
+
+			local data: ModuleScriptInfo = {
+				moduleScript = child,
+				replicationType = ancestorReplicationType,
+			}
+			moduleMap[moduleScriptName] = data
+			currentName = moduleScriptName
+			currentData = data
+			invalidateDependents(self)
 		end
 	end
 
 	maid:GiveTask(child:GetPropertyChangedSignal("Name"):Connect(update))
 	maid:GiveTask(child:GetPropertyChangedSignal("Archivable"):Connect(update))
+	maid:GiveTask(removeCurrent)
 
 	update()
 
@@ -309,10 +394,12 @@ function PackageTracker._storeModuleScript(
 		replicationType = ancestorReplicationType,
 	}
 	self._packageModuleScriptMap[moduleScriptName] = data
+	invalidateDependents(self)
 
 	return function()
 		if self._packageModuleScriptMap[moduleScriptName] == data then
 			self._packageModuleScriptMap[moduleScriptName] = nil
+			invalidateDependents(self)
 		end
 	end
 end
@@ -505,11 +592,30 @@ function PackageTracker._tryStorePackage(
 
 	local packageTracker = self._packageTrackerProvider:AddPackageRoot(packageInst)
 	table.insert(self._subpackagesTrackerList, packageTracker)
+	self._subpackageModuleIndex = nil
+
+	local dependents = packageTracker._dependentCounts
+	if not dependents then
+		dependents = {}
+		packageTracker._dependentCounts = dependents
+	end
+	dependents[self] = (dependents[self] or 0) + 1
 
 	return function()
 		local index = table.find(self._subpackagesTrackerList, packageTracker)
 		if index then
 			table.remove(self._subpackagesTrackerList, index)
+			self._subpackageModuleIndex = nil
+		end
+
+		local currentDependents = packageTracker._dependentCounts
+		if currentDependents then
+			local remaining = (currentDependents[self] or 0) - 1
+			if remaining <= 0 then
+				currentDependents[self] = nil
+			else
+				currentDependents[self] = remaining
+			end
 		end
 
 		if self._subpackagesMap[fullPackageName] == packageInst then
