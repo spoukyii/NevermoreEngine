@@ -23,6 +23,7 @@ export type ObservableSet<T> = typeof(setmetatable(
 	{} :: {
 		_maid: Maid.Maid,
 		_set: Set.Set<T>,
+		_count: number,
 		_containsObservables: any,
 		_countValue: ValueObject.ValueObject<number>,
 		ItemAdded: Signal.Signal<T>,
@@ -41,6 +42,7 @@ function ObservableSet.new<T>(): ObservableSet<T>
 
 	self._maid = Maid.new()
 	self._set = {}
+	self._count = 0
 
 	self._containsObservables = self._maid:Add(ObservableSubscriptionTable.new())
 	self._countValue = self._maid:Add(ValueObject.new(0, "number"))
@@ -124,9 +126,11 @@ function ObservableSet.ObserveItemsBrio<T>(self: ObservableSet<T>): Observable.O
 		end))
 
 		-- Walk a snapshot: inserting keys during a table walk can skip existing ones
-		for item in table.clone(self._set) do
-			if self._set[item] then
-				handleItem(item)
+		if next(self._set) ~= nil then
+			for item in table.clone(self._set) do
+				if self._set[item] then
+					handleItem(item)
+				end
 			end
 		end
 
@@ -196,7 +200,7 @@ end
 	@return number
 ]=]
 function ObservableSet.GetCount<T>(self: ObservableSet<T>): number
-	return self._countValue.Value or 0
+	return self._count
 end
 
 ObservableSet.__len = ObservableSet.GetCount
@@ -221,7 +225,9 @@ function ObservableSet.Add<T>(self: ObservableSet<T>, item: T): () -> ()
 		self._set[item] = true
 
 		-- Fire events
-		self._countValue.Value = self._countValue.Value + 1
+		local count = self._count + 1
+		self._count = count
+		self._countValue.Value = count
 		self.ItemAdded:Fire(item)
 		self._containsObservables:Fire(item, true)
 	end
@@ -249,7 +255,11 @@ function ObservableSet.Remove<T>(self: ObservableSet<T>, item: T): boolean
 		if self.Destroy then
 			self.ItemRemoved:Fire(item)
 		end
-		self._countValue.Value = self._countValue.Value - 1
+		local count = self._count - 1
+		self._count = count
+		if rawget(self._countValue :: any, "_value") ~= nil then
+			self._countValue.Value = count
+		end
 		return true
 	else
 		return false
@@ -270,9 +280,15 @@ end
 	@return { T }
 ]=]
 function ObservableSet.GetList<T>(self: ObservableSet<T>): { T }
-	local list = table.create(self._countValue.Value)
+	local count = self._count
+	if count == 0 then
+		return {}
+	end
+	local list = table.create(count)
+	local i = 0
 	for item, _ in self._set do
-		table.insert(list, item)
+		i += 1
+		list[i] = item
 	end
 	return list
 end

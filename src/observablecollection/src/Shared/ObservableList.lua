@@ -126,12 +126,17 @@ end
 
 	@return (T) -> ((T, nextIndex: any) -> ...any, T?)
 ]=]
-function ObservableList.__iter<T>(self: ObservableList<T>): SortFunctionUtils.WrappedIterator<number, T>
-	return coroutine.wrap(function()
-		for index, value in self._keyList do
-			coroutine.yield(index, self._contents[value])
-		end
-	end)
+local function iterateList<T>(self: ObservableList<T>, index: number): (number?, T?)
+	local nextIndex = index + 1
+	local key = self._keyList[nextIndex]
+	if key == nil then
+		return nil, nil
+	end
+	return nextIndex, self._contents[key]
+end
+
+function ObservableList.__iter<T>(self: ObservableList<T>): any
+	return iterateList, self, 0
 end
 
 --[=[
@@ -287,7 +292,7 @@ end
 	@return number
 ]=]
 function ObservableList.GetCount<T>(self: ObservableList<T>): number
-	return self._countValue.Value or 0
+	return #self._keyList
 end
 
 ObservableList.__len = ObservableList.GetCount
@@ -380,7 +385,7 @@ function ObservableList.InsertAt<T>(self: ObservableList<T>, item: T, index: num
 	self._keyList[index] = key
 
 	-- Fire off count
-	self._countValue.Value = self._countValue.Value + 1
+	self._countValue.Value = n + 1
 
 	-- Fire off add
 	self.ItemAdded:Fire(item, index, key)
@@ -489,7 +494,7 @@ function ObservableList.RemoveByKey<T>(self: ObservableList<T>, key): T?
 	self._keyList[n] = nil
 
 	-- Fire off that count changed
-	self._countValue.Value = self._countValue.Value - 1
+	self._countValue.Value = n - 1
 
 	if self.Destroy then
 		self.ItemRemoved:Fire(item, key)
@@ -529,9 +534,15 @@ end
 	@return { T }
 ]=]
 function ObservableList.GetList<T>(self: ObservableList<T>): { T }
-	local list = table.create(#self._keyList)
-	for index, key in self._keyList do
-		list[index] = self._contents[key]
+	local keyList = self._keyList
+	local n = #keyList
+	if n == 0 then
+		return {}
+	end
+	local contents = self._contents
+	local list = table.create(n)
+	for index = 1, n do
+		list[index] = contents[keyList[index]]
 	end
 	return list
 end

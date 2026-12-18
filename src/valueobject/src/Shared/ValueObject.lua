@@ -359,7 +359,11 @@ end
 
 function ValueObject:__newindex(index, value)
 	if index == "Value" then
-		if rawget(self :: any, "_checkType") == nil then
+		local checkType = rawget(self :: any, "_checkType")
+		if checkType == nil or type(checkType) == "string" then
+			if checkType ~= nil and typeof(value) ~= checkType then
+				error(string.format("Expected value of type %q, got %q instead", checkType, typeof(value)))
+			end
 			local previous = rawget(self :: any, "_value")
 			if previous ~= value then
 				if rawget(self :: any, "_lastEventContext") ~= nil then
