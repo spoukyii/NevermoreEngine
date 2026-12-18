@@ -56,7 +56,10 @@ function ReplicatorReferences.SetReference(self: ReplicatorReferences, orig: Ins
 
 	if self._lookup[orig] ~= replicated then
 		self._lookup[orig] = replicated
-		self:_fireSubs(orig, replicated)
+		local list = self._listeners[orig]
+		if list then
+			self:_fireSubs(list, replicated)
+		end
 	end
 end
 
@@ -66,7 +69,10 @@ function ReplicatorReferences.UnsetReference(self: ReplicatorReferences, orig: I
 
 	if self._lookup[orig] == replicated then
 		self._lookup[orig] = nil
-		self:_fireSubs(orig, nil)
+		local list = self._listeners[orig]
+		if list then
+			self:_fireSubs(list, nil)
+		end
 	end
 end
 
@@ -74,14 +80,7 @@ function ReplicatorReferences.GetReference(self: ReplicatorReferences, orig: Ins
 	return self._lookup[orig]
 end
 
-function ReplicatorReferences._fireSubs(self: ReplicatorReferences, orig: Instance, newValue: Instance?)
-	assert(typeof(orig) == "Instance", "Bad orig")
-
-	local list = self._listeners[orig]
-	if not list then
-		return
-	end
-
+function ReplicatorReferences._fireSubs(_self: ReplicatorReferences, list: ListenerList, newValue: Instance?)
 	local node = list.head
 	while node do
 		local nextNode = node.next

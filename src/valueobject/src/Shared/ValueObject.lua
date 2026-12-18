@@ -9,7 +9,6 @@ local require = require(script.Parent.loader).load(script)
 
 local Brio = require("Brio")
 local DuckTypeUtils = require("DuckTypeUtils")
-local Maid = require("Maid")
 local MaidTaskUtils = require("MaidTaskUtils")
 local Observable = require("Observable")
 local Rx = require("Rx")
@@ -71,12 +70,15 @@ function ValueObject.new<T>(baseValue: T?, checkType: ValueObjectTypeArg?): Valu
 		ValueObject
 	)
 
-	if type(checkType) == "string" then
-		if typeof(baseValue) ~= checkType then
-			error(string.format("Expected value of type %q, got %q instead", checkType, typeof(baseValue)))
+	if checkType ~= nil then
+		local ct = type(checkType)
+		if ct == "string" then
+			if typeof(baseValue) ~= checkType then
+				error(string.format("Expected value of type %q, got %q instead", checkType, typeof(baseValue)))
+			end
+		elseif ct == "function" then
+			assert(checkType(baseValue))
 		end
-	elseif type(checkType) == "function" then
-		assert(checkType(baseValue))
 	end
 
 	return self
@@ -226,30 +228,46 @@ function ValueObject.ObserveBrio<T>(self: ValueObject<T>, condition: Rx.Predicat
 			return
 		end
 
-		local maid = Maid.new()
+		local currentBrio: any = nil
 
 		local function handleNewValue(newValue: T, ...)
 			if not condition or condition(newValue) then
 				local brio = Brio.new(newValue, ...)
-				maid._current = brio
+				local prev = currentBrio
+				currentBrio = brio
+				if prev then
+					prev:Kill()
+				end
 				sub:Fire(brio)
 			else
-				maid._current = nil
+				local prev = currentBrio
+				if prev then
+					currentBrio = nil
+					prev:Kill()
+				end
 			end
 		end
 
-		maid:GiveTask(self.Changed:Connect(function(newValue, _previous, ...)
+		local conn = self.Changed:Connect(function(newValue, _previous, ...)
 			handleNewValue(newValue, ...)
-		end))
+		end)
 
 		local args = rawget(self :: any, "_lastEventContext")
+		local value: T = rawget(self :: any, "_value") :: any
 		if args then
-			handleNewValue(self.Value, table.unpack(args, 1, args.n))
+			handleNewValue(value, table.unpack(args, 1, args.n))
 		else
-			handleNewValue(self.Value)
+			handleNewValue(value)
 		end
 
-		return maid
+		return function()
+			conn:Disconnect()
+			local prev = currentBrio
+			if prev then
+				currentBrio = nil
+				prev:Kill()
+			end
+		end
 	end) :: any
 end
 

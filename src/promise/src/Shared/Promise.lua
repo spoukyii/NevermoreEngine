@@ -16,6 +16,10 @@ local _emptyFulfilledPromise = nil
 local EMPTY_PACKED_TUPLE = table.freeze({ n = 0 })
 -- Shared sentinel for a pending promise with no attached continuations yet (avoids allocating `{}` per Promise.new).
 local PENDING_EMPTY: any = table.freeze({})
+-- Internal markers inside the flat stride-3 _pendingExecuteList array ({ a, b, c, ... })
+-- so Wait/Yield and Resolve(pendingPromise) avoid allocating wrapper closures and child Promises.
+local WAIT_MARKER: any = table.freeze({})
+local FORWARD_MARKER: any = table.freeze({})
 
 local Promise = {}
 Promise.ClassName = "Promise"
@@ -35,6 +39,18 @@ export type Promise<T...> = typeof(setmetatable(
 	},
 	{} :: typeof({ __index = Promise })
 ))
+
+local function enqueuePending(self: any, a: any, b: any, c: any)
+	local list = self._pendingExecuteList
+	if list == PENDING_EMPTY then
+		self._pendingExecuteList = { a, b, c }
+	else
+		local n = #list
+		list[n + 1] = a
+		list[n + 2] = b
+		list[n + 3] = c
+	end
+end
 
 --[=[
 	Determines whether a value is a promise or not.
@@ -207,19 +223,21 @@ end
 	@return T
 ]=]
 function Promise.Wait<T...>(self: Promise<T...>): T...
-	if self._fulfilled then
-		return table.unpack(self._fulfilled, 1, self._fulfilled.n)
+	local fulfilled = self._fulfilled
+	if fulfilled then
+		local n = fulfilled.n
+		if n == 1 then
+			return fulfilled[1]
+		elseif n == 0 then
+			return
+		end
+		return table.unpack(fulfilled, 1, n)
 	elseif self._rejected then
 		self._unconsumedException = false
 		error(tostring(self._rejected[1]), 2)
 	else
-		local waitingCoroutine = coroutine.running()
-
-		self:Then(function()
-			task.spawn(waitingCoroutine)
-		end, function()
-			task.spawn(waitingCoroutine)
-		end)
+		self._unconsumedException = false
+		enqueuePending(self, coroutine.running(), false, WAIT_MARKER)
 
 		coroutine.yield()
 
@@ -232,7 +250,14 @@ function Promise.Wait<T...>(self: Promise<T...>): T...
 			end
 			error(msg, 2)
 		elseif self._fulfilled then
-			return table.unpack(self._fulfilled, 1, self._fulfilled.n)
+			local result = self._fulfilled
+			local n = result.n
+			if n == 1 then
+				return result[1]
+			elseif n == 0 then
+				return
+			end
+			return table.unpack(result, 1, n)
 		else
 			error("Bad state")
 		end
@@ -248,26 +273,49 @@ end
 	@return boolean, T
 ]=]
 function Promise.Yield<T...>(self: Promise<T...>): (boolean, T...)
-	if self._fulfilled then
-		return true, table.unpack(self._fulfilled, 1, self._fulfilled.n)
+	local fulfilled = self._fulfilled
+	if fulfilled then
+		local n = fulfilled.n
+		if n == 1 then
+			return true, fulfilled[1]
+		elseif n == 0 then
+			return true
+		end
+		return true, table.unpack(fulfilled, 1, n)
 	elseif self._rejected then
 		self._unconsumedException = false
-		return false, table.unpack(self._rejected, 1, self._rejected.n)
+		local rejected = self._rejected
+		local n = rejected.n
+		if n == 1 then
+			return false, rejected[1]
+		elseif n == 0 then
+			return false
+		end
+		return false, table.unpack(rejected, 1, n)
 	else
-		local waitingCoroutine = coroutine.running()
-
-		self:Then(function()
-			task.spawn(waitingCoroutine)
-		end, function()
-			task.spawn(waitingCoroutine)
-		end)
+		self._unconsumedException = false
+		enqueuePending(self, coroutine.running(), false, WAIT_MARKER)
 
 		coroutine.yield()
 
 		if self._fulfilled then
-			return true, table.unpack(self._fulfilled, 1, self._fulfilled.n)
+			local result = self._fulfilled
+			local n = result.n
+			if n == 1 then
+				return true, result[1]
+			elseif n == 0 then
+				return true
+			end
+			return true, table.unpack(result, 1, n)
 		elseif self._rejected then
-			return false, table.unpack(self._rejected, 1, self._rejected.n)
+			local rejected = self._rejected
+			local n = rejected.n
+			if n == 1 then
+				return false, rejected[1]
+			elseif n == 0 then
+				return false
+			end
+			return false, table.unpack(rejected, 1, n)
 		else
 			error("Bad state")
 		end
@@ -302,23 +350,7 @@ function Promise:Resolve<T...>(...: T...): ()
 			local promise2 = first
 			if promise2._pendingExecuteList then -- pending
 				promise2._unconsumedException = false
-				local entry = {
-					function(...)
-						self:Resolve(...)
-					end,
-					function(...)
-						-- Still need to verify at this point that we're pending!
-						if self._pendingExecuteList then
-							self:_reject(table.pack(...))
-						end
-					end,
-				}
-				local list2 = promise2._pendingExecuteList
-				if list2 == PENDING_EMPTY then
-					promise2._pendingExecuteList = { entry }
-				else
-					list2[#list2 + 1] = entry
-				end
+				enqueuePending(promise2, FORWARD_MARKER, false, self)
 			elseif promise2._rejected then -- rejected
 				promise2._unconsumedException = false
 				self:_reject(promise2._rejected)
@@ -351,7 +383,7 @@ end
 	@param values { T } -- Params to fulfil with
 	@private
 ]]
-function Promise._fulfill<T...>(self: Promise<T...>, values: { any }): ()
+function Promise._fulfill<T...>(self: Promise<T...>, values: { n: number, [number]: any }): ()
 	if not self._pendingExecuteList then
 		return
 	end
@@ -361,8 +393,29 @@ function Promise._fulfill<T...>(self: Promise<T...>, values: { any }): ()
 	local list = self._pendingExecuteList
 	self._pendingExecuteList = nil
 	if list ~= PENDING_EMPTY then
-		for _, data in list do
-			self:_executeThen(data[1], data[2], data[3])
+		local count = values.n
+		for i = 1, #list, 3 do
+			local a = list[i]
+			local p2 = list[i + 2]
+			if type(a) == "function" then
+				if p2 then
+					if count == 1 then
+						p2:Resolve(a(values[1]))
+					elseif count == 0 then
+						p2:Resolve(a())
+					else
+						p2:Resolve(a(table.unpack(values, 1, count)))
+					end
+				else
+					self:_executeThen(a, list[i + 1], nil)
+				end
+			elseif p2 == WAIT_MARKER then
+				task.spawn(a)
+			elseif a == FORWARD_MARKER then
+				p2:_fulfill(values)
+			elseif p2 then
+				p2:_fulfill(values)
+			end
 		end
 	end
 end
@@ -372,7 +425,18 @@ end
 	@param ... T -- Params to reject with
 ]=]
 function Promise.Reject<T...>(self: Promise<T...>, ...: any): ()
-	self:_reject(table.pack(...))
+	if not self._pendingExecuteList then
+		return
+	end
+
+	local n = select("#", ...)
+	if n == 0 then
+		self:_reject(EMPTY_PACKED_TUPLE)
+	elseif n == 1 then
+		self:_reject({ select(1, ...), n = 1 })
+	else
+		self:_reject(table.pack(...))
+	end
 end
 
 function Promise._reject<T...>(self: Promise<T...>, values: { n: number, [number]: any }): ()
@@ -385,8 +449,16 @@ function Promise._reject<T...>(self: Promise<T...>, values: { n: number, [number
 	local list = self._pendingExecuteList
 	self._pendingExecuteList = nil
 	if list ~= PENDING_EMPTY then
-		for _, data in list do
-			self:_executeThen(data[1], data[2], data[3])
+		for i = 1, #list, 3 do
+			local a = list[i]
+			local p2 = list[i + 2]
+			if p2 == WAIT_MARKER then
+				task.spawn(a)
+			elseif a == FORWARD_MARKER then
+				p2:_reject(values)
+			else
+				self:_executeThen(a, list[i + 1], if p2 then p2 else nil)
+			end
 		end
 	end
 
@@ -482,13 +554,19 @@ function Promise.Then<T...>(
 		-- tail of the chain if nobody ever handles it.
 		self._unconsumedException = false
 
-		local promise: Promise<T...> = Promise.new()
-		local entry: { any } = { onFulfilled, onRejected, promise }
+		local promise: Promise<T...> = setmetatable({
+			_pendingExecuteList = PENDING_EMPTY,
+			_unconsumedException = true,
+			_source = if ENABLE_TRACEBACK then debug.traceback("Promise.new()", 2) else "",
+		}, Promise)
 		local list = self._pendingExecuteList
 		if list == PENDING_EMPTY then
-			self._pendingExecuteList = { entry }
+			self._pendingExecuteList = { onFulfilled or false, onRejected or false, promise }
 		else
-			list[#list + 1] = entry
+			local n = #list
+			list[n + 1] = onFulfilled or false
+			list[n + 2] = onRejected or false
+			list[n + 3] = promise
 		end
 		return promise
 	else
@@ -577,11 +655,26 @@ end
 	@return any
 ]=]
 function Promise.GetResults<T...>(self: Promise<T...>): (boolean, T...)
-	if self._rejected then
+	local rejected = self._rejected
+	if rejected then
 		self._unconsumedException = false
-		return false, table.unpack(self._rejected, 1, self._rejected.n)
-	elseif self._fulfilled then
-		return true, table.unpack(self._fulfilled, 1, self._fulfilled.n)
+		local n = rejected.n
+		if n == 1 then
+			return false, rejected[1]
+		elseif n == 0 then
+			return false
+		end
+		return false, table.unpack(rejected, 1, n)
+	end
+	local fulfilled = self._fulfilled
+	if fulfilled then
+		local n = fulfilled.n
+		if n == 1 then
+			return true, fulfilled[1]
+		elseif n == 0 then
+			return true
+		end
+		return true, table.unpack(fulfilled, 1, n)
 	else
 		error("Still pending")
 	end
@@ -591,18 +684,10 @@ function Promise._getResolveReject<T...>(self: Promise<T...>): (Resolve<T...>, R
 	return function(...)
 		self:Resolve(...)
 	end, function(...)
-		self:_reject(table.pack(...))
+		self:Reject(...)
 	end
 end
 
---[=[
-	@private
-
-	@param onFulfilled function?
-	@param onRejected function?
-	@param promise2 Promise<T...>? -- May be nil. If it is, then we have the option to return self
-	@return Promise
-]=]
 local function wrapThenResult(...: any): Promise<...any>
 	local n = select("#", ...)
 	if n == 0 then
@@ -627,6 +712,14 @@ local function wrapThenResult(...: any): Promise<...any>
 	return promise
 end
 
+--[=[
+	@private
+
+	@param onFulfilled function?
+	@param onRejected function?
+	@param promise2 Promise<T...>? -- May be nil. If it is, then we have the option to return self
+	@return Promise
+]=]
 function Promise._executeThen<T...>(
 	self: Promise<T...>,
 	onFulfilled: any,

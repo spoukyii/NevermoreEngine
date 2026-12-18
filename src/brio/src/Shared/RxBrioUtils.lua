@@ -14,8 +14,84 @@ local BrioUtils = require("BrioUtils")
 local Maid = require("Maid")
 local Observable = require("Observable")
 local Rx = require("Rx")
+local Subscription = require("Subscription")
 
 local RxBrioUtils = {}
+
+local function subscribeForward(source: any, onFire: any, sub: any)
+	if getmetatable(source) == Observable and getmetatable(sub) == Subscription then
+		local inner = Subscription._newForward(onFire, sub, source._source)
+		local cleanup = source._onSubscribe(inner)
+		if cleanup ~= nil then
+			inner:_assignCleanup(cleanup)
+		end
+		return inner
+	end
+
+	return source:Subscribe(onFire, sub:GetFailComplete())
+end
+
+local function toBrioMapper(result)
+	if Brio.isBrio(result) then
+		return result
+	end
+
+	return Brio.new(result)
+end
+
+local function combineTwoBrios(brio1: any, brio2: any, ...: any): any
+	if brio1:IsDead() or brio2:IsDead() then
+		return Brio.DEAD
+	end
+
+	local topBrio = Brio.new(...)
+	local conn1
+	local conn2
+	local topConn
+	local function killTop()
+		conn1:Disconnect()
+		conn2:Disconnect()
+		topConn:Disconnect()
+		topBrio:Kill()
+	end
+	conn1 = brio1:GetDiedSignal():Connect(killTop)
+	conn2 = brio2:GetDiedSignal():Connect(killTop)
+	topConn = topBrio:GetDiedSignal():Connect(function()
+		topConn:Disconnect()
+		conn1:Disconnect()
+		conn2:Disconnect()
+	end)
+	return topBrio
+end
+
+local function mapBrioResult(brio: any, ...: any): any
+	local n = select("#", ...)
+	if n == 0 then
+		return BrioUtils.withOtherValues(brio)
+	elseif n == 1 then
+		local first = ...
+		if Brio.isBrio(first) then
+			return combineTwoBrios(brio, first, first:GetValue())
+		else
+			return BrioUtils.withOtherValues(brio, first)
+		end
+	else
+		local brios = { brio }
+		local args = table.create(n)
+
+		for index = 1, n do
+			local item = select(index, ...)
+			if Brio.isBrio(item) then
+				brios[#brios + 1] = item
+				args[index] = item:GetValue() -- we lose data here, but I think this is fine
+			else
+				args[index] = item
+			end
+		end
+
+		return BrioUtils.first(brios, table.unpack(args, 1, n))
+	end
+end
 
 --[=[
 	Creates a new observable wrapping the brio with the brio lasting for the lifetime of the observable
@@ -24,18 +100,19 @@ local RxBrioUtils = {}
 	@return Observable<Brio<T>>
 ]=]
 function RxBrioUtils.ofBrio<T>(callback: ((Maid.Maid) -> T) | T): Observable.Observable<Brio.Brio<T>>
-	return Observable.new(function(sub)
-		local maid = Maid.new()
-
-		if type(callback) == "function" then
+	if type(callback) == "function" then
+		return Observable.new(function(sub)
+			local maid = Maid.new()
 			local brio = maid:Add(Brio.new(callback(maid)))
 			sub:Fire(brio)
-		else
-			local brio = maid:Add(Brio.new(callback))
-			sub:Fire(brio)
-		end
+			return maid
+		end) :: any
+	end
 
-		return maid
+	return Observable.new(function(sub)
+		local brio = Brio.new(callback)
+		sub:Fire(brio)
+		return brio
 	end) :: any
 end
 
@@ -45,13 +122,7 @@ end
 	@return (source: Observable<Brio<T> | T>) -> Observable<Brio<T>>
 ]=]
 function RxBrioUtils.toBrio<T>(): Observable.Transformer<(Brio.Brio<T> | T), (Brio.Brio<T>)>
-	return Rx.map(function(result)
-		if Brio.isBrio(result) then
-			return result
-		end
-
-		return Brio.new(result)
-	end) :: any
+	return Rx.map(toBrioMapper) :: any
 end
 
 --[=[
@@ -83,17 +154,53 @@ function RxBrioUtils.completeOnDeath<T...>(
 	return Observable.new(function(sub)
 		if brio:IsDead() then
 			sub:Complete()
-			return
+			return nil
 		end
 
-		local maid = brio:ToMaid()
+		local cleaned = false
+		local innerSub: any = nil
+		local diedConn: any = nil
 
-		maid:GiveTask(function()
+		diedConn = brio:GetDiedSignal():Connect(function()
+			diedConn = nil
+			cleaned = true
+			if innerSub then
+				local s = innerSub
+				innerSub = nil
+				s:Destroy()
+			end
 			sub:Complete()
 		end)
-		maid:GiveTask(observable:Subscribe(sub:GetFireFailComplete()))
 
-		return maid
+		innerSub = subscribeForward(observable, function(...)
+			sub:Fire(...)
+		end, sub)
+
+		if cleaned then
+			if innerSub then
+				local s = innerSub
+				innerSub = nil
+				s:Destroy()
+			end
+			return nil
+		end
+
+		return function()
+			if cleaned then
+				return
+			end
+			cleaned = true
+			if diedConn then
+				local c = diedConn
+				diedConn = nil
+				c:Disconnect()
+			end
+			if innerSub then
+				local s = innerSub
+				innerSub = nil
+				s:Destroy()
+			end
+		end
 	end)
 end
 
@@ -284,10 +391,14 @@ end
 function RxBrioUtils.reemitLastBrioOnDeath()
 	return function(source)
 		return Observable.new(function(sub)
-			local maid = Maid.new()
+			local diedConn: any = nil
 
-			maid:GiveTask(source:Subscribe(function(brio)
-				maid._conn = nil
+			local innerSub = subscribeForward(source, function(brio)
+				if diedConn then
+					local prev = diedConn
+					diedConn = nil
+					prev:Disconnect()
+				end
 
 				if not Brio.isBrio(brio) then
 					warn(string.format("[RxBrioUtils.reemitLastBrioOnDeath] - Not a brio, %q", tostring(brio)))
@@ -301,18 +412,25 @@ function RxBrioUtils.reemitLastBrioOnDeath()
 				end
 
 				-- Setup conn!
-				maid._conn = brio:GetDiedSignal():Connect(function()
+				diedConn = brio:GetDiedSignal():Connect(function()
 					sub:Fire(brio)
 				end)
 
 				sub:Fire(brio)
-			end, function(...)
-				sub:Fail(...)
-			end, function(...)
-				sub:Complete(...)
-			end))
+			end, sub)
 
-			return maid
+			return function()
+				if innerSub then
+					local s = innerSub
+					innerSub = nil
+					s:Destroy()
+				end
+				if diedConn then
+					local c = diedConn
+					diedConn = nil
+					c:Disconnect()
+				end
+			end
 		end)
 	end
 end
@@ -329,9 +447,7 @@ function RxBrioUtils.where<T>(predicate: Rx.Predicate<T>)
 	assert(type(predicate) == "function", "Bad predicate")
 	return function(source)
 		return Observable.new(function(sub)
-			local maid = Maid.new()
-
-			maid:GiveTask(source:Subscribe(function(brio)
+			return subscribeForward(source, function(brio)
 				assert(Brio.isBrio(brio), "Not a brio")
 				if brio:IsDead() then
 					return
@@ -340,9 +456,7 @@ function RxBrioUtils.where<T>(predicate: Rx.Predicate<T>)
 				if predicate(brio:GetValue()) then
 					sub:Fire(brio)
 				end
-			end, sub:GetFailComplete()))
-
-			return maid
+			end, sub)
 		end)
 	end
 end
@@ -561,21 +675,24 @@ end
 function RxBrioUtils.map(project)
 	return Rx.map(function(...)
 		local n = select("#", ...)
+		if n == 1 then
+			local first = ...
+			if Brio.isBrio(first) then
+				return mapBrioResult(first, project(first:GetValue()))
+			end
+		end
+
 		local brios = {}
 		local args
 
 		if n == 1 then
-			if Brio.isBrio(...) then
-				table.insert(brios, (...))
-				args = (...):GetPackedValues()
-			else
-				args = { [1] = ... }
-			end
+			args = { [1] = ..., n = 1 }
 		else
-			args = {}
-			for index, item in { ... } do
+			args = table.create(n)
+			for index = 1, n do
+				local item = select(index, ...)
 				if Brio.isBrio(item) then
-					table.insert(brios, item)
+					brios[#brios + 1] = item
 					args[index] = item:GetValue() -- we lose data here, but I think this is fine
 				else
 					args[index] = item
@@ -585,11 +702,11 @@ function RxBrioUtils.map(project)
 		end
 
 		local results = table.pack(project(table.unpack(args, 1, args.n)))
-		local transformedResults = {}
+		local transformedResults = table.create(results.n)
 		for i = 1, results.n do
 			local item = results[i]
 			if Brio.isBrio(item) then
-				table.insert(brios, item) -- add all subsequent brios into this table...
+				brios[#brios + 1] = item -- add all subsequent brios into this table...
 				transformedResults[i] = ((item :: any) :: Brio.Brio<unknown>):GetValue()
 			else
 				transformedResults[i] = item
@@ -602,30 +719,7 @@ end
 
 function RxBrioUtils._mapResult(brio)
 	return function(...)
-		local n = select("#", ...)
-		if n == 0 then
-			return BrioUtils.withOtherValues(brio)
-		elseif n == 1 then
-			if Brio.isBrio(...) then
-				return BrioUtils.first({ brio, (...) }, (...):GetValue())
-			else
-				return BrioUtils.withOtherValues(brio, ...)
-			end
-		else
-			local brios = { brio }
-			local args = {}
-
-			for index, item in { ... } do
-				if Brio.isBrio(item) then
-					table.insert(brios, item)
-					args[index] = item:GetValue() -- we lose data here, but I think this is fine
-				else
-					args[index] = item
-				end
-			end
-
-			return BrioUtils.first(brios, unpack(args, 1, n))
-		end
+		return mapBrioResult(brio, ...)
 	end
 end
 
@@ -650,9 +744,57 @@ function RxBrioUtils.mapBrioBrio(project)
 		local observable = project(brio:GetValue())
 		assert(Observable.isObservable(observable), "Not an observable")
 
-		return RxBrioUtils.completeOnDeath(brio, observable):Pipe({
-			Rx.map(RxBrioUtils._mapResult(brio)) :: any,
-		}) :: any
+		return Observable.new(function(sub)
+			if brio:IsDead() then
+				sub:Complete()
+				return nil
+			end
+
+			local cleaned = false
+			local innerSub: any = nil
+			local diedConn: any = nil
+
+			diedConn = brio:GetDiedSignal():Connect(function()
+				diedConn = nil
+				cleaned = true
+				if innerSub then
+					local s = innerSub
+					innerSub = nil
+					s:Destroy()
+				end
+				sub:Complete()
+			end)
+
+			innerSub = subscribeForward(observable, function(...)
+				sub:Fire(mapBrioResult(brio, ...))
+			end, sub)
+
+			if cleaned then
+				if innerSub then
+					local s = innerSub
+					innerSub = nil
+					s:Destroy()
+				end
+				return nil
+			end
+
+			return function()
+				if cleaned then
+					return
+				end
+				cleaned = true
+				if diedConn then
+					local c = diedConn
+					diedConn = nil
+					c:Disconnect()
+				end
+				if innerSub then
+					local s = innerSub
+					innerSub = nil
+					s:Destroy()
+				end
+			end
+		end) :: any
 	end
 end
 
@@ -740,23 +882,42 @@ RxBrioUtils.flattenToValueAndNil = RxBrioUtils.emitOnDeath(nil)
 function RxBrioUtils.onlyLastBrioSurvives()
 	return function(source)
 		return Observable.new(function(sub)
-			local maid = Maid.new()
+			local lastBrio: any = nil
 
-			maid:GiveTask(source:Subscribe(function(brio)
+			local innerSub = subscribeForward(source, function(brio)
 				if not Brio.isBrio(brio) then
 					warn(string.format("[RxBrioUtils.onlyLastBrioSurvives] - Not a brio, %q", tostring(brio)))
-					maid._lastBrio = nil
+					local prev = lastBrio
+					lastBrio = nil
+					if prev then
+						prev:Kill()
+					end
 					sub:Fail("Not a brio")
 					return
 				end
 
 				local wrapperBrio = BrioUtils.clone(brio)
-				maid._lastBrio = wrapperBrio
+				local prev = lastBrio
+				lastBrio = wrapperBrio
+				if prev then
+					prev:Kill()
+				end
 
 				sub:Fire(wrapperBrio)
-			end, sub:GetFailComplete()))
+			end, sub)
 
-			return maid
+			return function()
+				if innerSub then
+					local s = innerSub
+					innerSub = nil
+					s:Destroy()
+				end
+				if lastBrio then
+					local prev = lastBrio
+					lastBrio = nil
+					prev:Kill()
+				end
+			end
 		end)
 	end
 end
@@ -775,11 +936,15 @@ function RxBrioUtils.switchToBrio<T>(predicate: Rx.Predicate<T>?)
 
 	return function(source)
 		return Observable.new(function(sub)
-			local topMaid = Maid.new()
+			local lastBrio: any = nil
 
-			topMaid:GiveTask(source:Subscribe(function(result, ...)
+			local innerSub = subscribeForward(source, function(result, ...)
 				-- Always kill previous brio first
-				topMaid._last = nil
+				local prev = lastBrio
+				lastBrio = nil
+				if prev then
+					prev:Kill()
+				end
 
 				if Brio.isBrio(result) then
 					if result:IsDead() then
@@ -788,19 +953,30 @@ function RxBrioUtils.switchToBrio<T>(predicate: Rx.Predicate<T>?)
 
 					if predicate == nil or predicate(result:GetValue()) then
 						local newBrio = BrioUtils.clone(result)
-						topMaid._last = newBrio
+						lastBrio = newBrio
 						sub:Fire(newBrio)
 					end
 				else
 					if predicate == nil or predicate(result, ...) then
 						local newBrio = Brio.new(result, ...)
-						topMaid._last = newBrio
+						lastBrio = newBrio
 						sub:Fire(newBrio)
 					end
 				end
-			end, sub:GetFailComplete()))
+			end, sub)
 
-			return topMaid
+			return function()
+				if innerSub then
+					local s = innerSub
+					innerSub = nil
+					s:Destroy()
+				end
+				if lastBrio then
+					local prev = lastBrio
+					lastBrio = nil
+					prev:Kill()
+				end
+			end
 		end)
 	end
 end
