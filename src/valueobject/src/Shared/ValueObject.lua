@@ -270,7 +270,9 @@ end
 	@return () -> () -- Cleanup
 ]=]
 function ValueObject.SetValue<T>(self: ValueObject<T>, value: T, ...)
-	self:_cleanupLastMountedSub()
+	if rawget(self :: any, "_lastMountedSub") then
+		self:_cleanupLastMountedSub()
+	end
 
 	ValueObject._applyValue(self, value, ...)
 
@@ -299,18 +301,21 @@ function ValueObject._applyValue<T>(self: ValueObject<T>, value: T, ...)
 	local previous = rawget(self :: any, "_value")
 	local checkType = rawget(self :: any, "_checkType")
 
-	if type(checkType) == "string" then
-		if typeof(value) ~= checkType then
-			error(string.format("Expected value of type %q, got %q instead", checkType, typeof(value)))
+	if checkType ~= nil then
+		local ct = type(checkType)
+		if ct == "string" then
+			if typeof(value) ~= checkType then
+				error(string.format("Expected value of type %q, got %q instead", checkType, typeof(value)))
+			end
+		elseif ct == "function" then
+			assert(checkType(value))
 		end
-	elseif typeof(checkType) == "function" then
-		assert(checkType(value))
 	end
 
 	if previous ~= value then
 		if select("#", ...) > 0 then
 			rawset(self :: any, "_lastEventContext", table.pack(...))
-		else
+		elseif rawget(self :: any, "_lastEventContext") ~= nil then
 			rawset(self :: any, "_lastEventContext", nil)
 		end
 
@@ -323,10 +328,12 @@ function ValueObject._applyValue<T>(self: ValueObject<T>, value: T, ...)
 end
 
 function ValueObject:__index(index)
-	if ValueObject[index] then
-		return ValueObject[index]
-	elseif index == "Value" then
+	if index == "Value" then
 		return rawget(self :: any, "_value")
+	end
+	local method = ValueObject[index]
+	if method ~= nil then
+		return method
 	elseif index == "Changed" then
 		-- Defer construction of Changed event until something needs it, since a lot
 		-- of times we don't need it
@@ -352,7 +359,20 @@ end
 
 function ValueObject:__newindex(index, value)
 	if index == "Value" then
-		-- Avoid deoptimization
+		if rawget(self :: any, "_checkType") == nil then
+			local previous = rawget(self :: any, "_value")
+			if previous ~= value then
+				if rawget(self :: any, "_lastEventContext") ~= nil then
+					rawset(self :: any, "_lastEventContext", nil)
+				end
+				rawset(self :: any, "_value", value)
+				local changed = rawget(self :: any, "Changed")
+				if changed then
+					changed:Fire(value, previous)
+				end
+			end
+			return
+		end
 		ValueObject._applyValue(self, value)
 	elseif index == "LastEventContext" or ValueObject[index] then
 		error(string.format("%q cannot be set in ValueObject", tostring(index)))

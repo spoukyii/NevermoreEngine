@@ -35,8 +35,8 @@ export type Queue<T> = typeof(setmetatable(
 ]=]
 function Queue.new<T>(): Queue<T>
 	return setmetatable({
-		_first = 0,
-		_last = -1,
+		_first = 1,
+		_last = 0,
 	}, Queue)
 end
 
@@ -81,13 +81,21 @@ end
 	@return T
 ]=]
 function Queue.PopLeft<T>(self: Queue<T>): T
-	if self._first > self._last then
+	local first = self._first
+	local last = self._last
+	if first > last then
 		error("Queue is empty")
 	end
 
-	local value = self[self._first]
-	self[self._first] = nil
-	self._first = self._first + 1
+	local value = self[first]
+	self[first] = nil
+	if first == last then
+		-- Reset indices when empty so entries stay in Luau's 1-based array part.
+		self._first = 1
+		self._last = 0
+	else
+		self._first = first + 1
+	end
 
 	return value
 end
@@ -97,13 +105,20 @@ end
 	@return T
 ]=]
 function Queue.PopRight<T>(self: Queue<T>): T
-	if self._first > self._last then
+	local first = self._first
+	local last = self._last
+	if first > last then
 		error("Queue is empty")
 	end
 
-	local value = self[self._last]
-	self[self._last] = nil
-	self._last = self._last - 1
+	local value = self[last]
+	self[last] = nil
+	if first == last then
+		self._first = 1
+		self._last = 0
+	else
+		self._last = last - 1
+	end
 
 	return value
 end

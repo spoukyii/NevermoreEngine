@@ -144,105 +144,197 @@ end
 	@param haystack string
 	@return boolean
 ]=]
+local function hasMatchPrepared(needleChars: { string }, n: number, lowerHaystack: string): boolean
+	local j = 1
+	local sfind = string.find
+	for i = 1, n do
+		local found = sfind(lowerHaystack, needleChars[i], j, true)
+		if not found then
+			return false
+		end
+		j = found + 1
+	end
+	return true
+end
+
 function Fzy.hasMatch(config: FzyConfig, needle: string, haystack: string): boolean
+	local n = #needle
+	if n > #haystack then
+		return false
+	end
+	if n == 0 then
+		return true
+	end
+
 	if not config.caseSensitive then
 		needle = string.lower(needle)
 		haystack = string.lower(haystack)
 	end
 
-	local j: number? = 1
-	for i = 1, string.len(needle) do
-		j = string.find(haystack, string.sub(needle, i, i), j, true)
-		if not j then
+	local j = 1
+	local sfind = string.find
+	local ssub = string.sub
+	for i = 1, n do
+		local found = sfind(haystack, ssub(needle, i, i), j, true)
+		if not found then
 			return false
-		else
-			j = j + 1
 		end
+		j = found + 1
 	end
 
 	return true
 end
 
-local function is_lower(c: string): boolean
-	return string.match(c, "%l") ~= nil
-end
+local function precomputeBonus(config: FzyConfig, hBuf: buffer, m: number, matchBonus: { number })
+	local slashScore = config.slashMatchScore
+	local wordScore = config.wordMatchScore
+	local dotScore = config.dotMatchScore
+	local capitalScore = config.capitalMatchScore
+	local readu8 = buffer.readu8
 
-local function is_upper(c: string): boolean
-	return string.match(c, "%u") ~= nil
-end
-
-local function precomputeBonus(config: FzyConfig, haystack: string)
-	local matchBonus = {}
-
-	local last_char = "/"
-	for i = 1, string.len(haystack) do
-		local this_char = string.sub(haystack, i, i)
-		if last_char == "/" or last_char == "\\" then
-			matchBonus[i] = config.slashMatchScore
-		elseif last_char == "-" or last_char == "_" or last_char == " " then
-			matchBonus[i] = config.wordMatchScore
-		elseif last_char == "." then
-			matchBonus[i] = config.dotMatchScore
-		elseif is_lower(last_char) and is_upper(this_char) then
-			matchBonus[i] = config.capitalMatchScore
+	local lastByte = 47 -- '/'
+	for i = 0, m - 1 do
+		local thisByte = readu8(hBuf, i)
+		if lastByte == 47 or lastByte == 92 then -- '/' or '\'
+			matchBonus[i + 1] = slashScore
+		elseif lastByte == 45 or lastByte == 95 or lastByte == 32 then -- '-', '_', ' '
+			matchBonus[i + 1] = wordScore
+		elseif lastByte == 46 then -- '.'
+			matchBonus[i + 1] = dotScore
+		elseif lastByte >= 97 and lastByte <= 122 and thisByte >= 65 and thisByte <= 90 then
+			matchBonus[i + 1] = capitalScore
 		else
-			matchBonus[i] = 0
+			matchBonus[i + 1] = 0
 		end
 
-		last_char = this_char
+		lastByte = thisByte
 	end
-
-	return matchBonus
 end
 
-local function compute(config: FzyConfig, needle: string, haystack: string, D: { { number } }, M)
-	-- Note that the match bonuses must be computed before the arguments are
-	-- converted to lowercase, since there are bonuses for camelCase.
+local function scoreLowered(config: FzyConfig, nBuf: buffer, n: number, haystack: string): number
+	local m = #haystack
+	local hOrig = buffer.fromstring(haystack)
+	local matchBonus = table.create(m, 0)
+	precomputeBonus(config, hOrig, m, matchBonus)
 
-	local matchBonus = precomputeBonus(config, haystack)
-	local n = string.len(needle)
-	local m = string.len(haystack)
+	local hBuf = if config.caseSensitive then hOrig else buffer.fromstring(string.lower(haystack))
+	local readu8 = buffer.readu8
+	local gapLeading = config.gapLeadingScore
+	local gapInner = config.gapInnerScore
+	local gapTrailing = config.gapTrailingScore
+	local consecutiveScore = config.consecutiveMatchScore
 
-	if not config.caseSensitive then
-		needle = string.lower(needle)
-		haystack = string.lower(haystack)
-	end
-
-	-- Because lua only grants access to chars through substring extraction,
-	-- get all the characters from the haystack once now, to reuse below.
-	local haystackChars = {}
-	for i = 1, m do
-		haystackChars[i] = string.sub(haystack, i, i)
-	end
+	local prevD = table.create(m, MIN_SCORE)
+	local prevM = table.create(m, MIN_SCORE)
+	local currD = table.create(m, MIN_SCORE)
+	local currM = table.create(m, MIN_SCORE)
 
 	for i = 1, n do
-		D[i] = {}
-		M[i] = {}
-
 		local prevScore = MIN_SCORE
-		local gapScore = i == n and config.gapTrailingScore or config.gapInnerScore
-		local needle_char = string.sub(needle, i, i)
+		local gapScore = if i == n then gapTrailing else gapInner
+		local needleByte = readu8(nBuf, i - 1)
 
 		for j = 1, m do
-			if needle_char == haystackChars[j] then
+			if needleByte == readu8(hBuf, j - 1) then
 				local score = MIN_SCORE
 				if i == 1 then
-					score = ((j - 1) * config.gapLeadingScore) + matchBonus[j]
+					score = ((j - 1) * gapLeading) + matchBonus[j]
 				elseif j > 1 then
-					local a = M[i - 1][j - 1] + matchBonus[j]
-					local b = D[i - 1][j - 1] + config.consecutiveMatchScore
-					score = math.max(a, b)
+					local a = prevM[j - 1] + matchBonus[j]
+					local b = prevD[j - 1] + consecutiveScore
+					score = if a >= b then a else b
 				end
-				D[i][j] = score
-				prevScore = math.max(score, prevScore + gapScore)
-				M[i][j] = prevScore
+				currD[j] = score
+				local nextPrev = prevScore + gapScore
+				prevScore = if score >= nextPrev then score else nextPrev
+				currM[j] = prevScore
 			else
-				D[i][j] = MIN_SCORE
-				prevScore = prevScore + gapScore
-				M[i][j] = prevScore
+				currD[j] = MIN_SCORE
+				prevScore += gapScore
+				currM[j] = prevScore
+			end
+		end
+
+		prevD, currD = currD, prevD
+		prevM, currM = currM, prevM
+	end
+
+	return prevM[m]
+end
+
+local function positionsLowered(
+	config: FzyConfig,
+	nBuf: buffer,
+	n: number,
+	haystack: string,
+	normHaystack: string?
+): ({ number }, number)
+	local m = #haystack
+	local hOrig = buffer.fromstring(haystack)
+	local matchBonus = table.create(m, 0)
+	precomputeBonus(config, hOrig, m, matchBonus)
+
+	local hBuf = if config.caseSensitive then hOrig else buffer.fromstring(normHaystack or string.lower(haystack))
+	local readu8 = buffer.readu8
+	local gapLeading = config.gapLeadingScore
+	local gapInner = config.gapInnerScore
+	local gapTrailing = config.gapTrailingScore
+	local consecutiveScore = config.consecutiveMatchScore
+
+	local total = n * m
+	local D = table.create(total, MIN_SCORE)
+	local M = table.create(total, MIN_SCORE)
+
+	for i = 1, n do
+		local prevScore = MIN_SCORE
+		local gapScore = if i == n then gapTrailing else gapInner
+		local needleByte = readu8(nBuf, i - 1)
+		local rowOff = (i - 1) * m
+		local prevOff = rowOff - m
+
+		for j = 1, m do
+			local idx = rowOff + j
+			if needleByte == readu8(hBuf, j - 1) then
+				local score = MIN_SCORE
+				if i == 1 then
+					score = ((j - 1) * gapLeading) + matchBonus[j]
+				elseif j > 1 then
+					local a = M[prevOff + j - 1] + matchBonus[j]
+					local b = D[prevOff + j - 1] + consecutiveScore
+					score = if a >= b then a else b
+				end
+				D[idx] = score
+				local nextPrev = prevScore + gapScore
+				prevScore = if score >= nextPrev then score else nextPrev
+				M[idx] = prevScore
+			else
+				prevScore += gapScore
+				M[idx] = prevScore
 			end
 		end
 	end
+
+	local positions = table.create(n, 0)
+	local match_required = false
+	local j = m
+	for i = n, 1, -1 do
+		local rowOff = (i - 1) * m
+		local prevOff = rowOff - m
+		while j >= 1 do
+			local dij = D[rowOff + j]
+			local mij = M[rowOff + j]
+			if dij ~= MIN_SCORE and (match_required or dij == mij) then
+				match_required = (i ~= 1) and (j ~= 1) and (mij == D[prevOff + j - 1] + consecutiveScore)
+				positions[i] = j
+				j -= 1
+				break
+			else
+				j -= 1
+			end
+		end
+	end
+
+	return positions, M[total]
 end
 
 --[=[
@@ -254,7 +346,9 @@ end
 	@return boolean
 ]=]
 function Fzy.isPerfectMatch(config: FzyConfig, needle: string, haystack: string): boolean
-	if config.caseSensitive then
+	if #needle ~= #haystack then
+		return false
+	elseif config.caseSensitive then
 		return needle == haystack
 	else
 		return string.lower(needle) == string.lower(haystack)
@@ -270,19 +364,18 @@ end
 	@return number -- higher scores indicate better matches. See also [Fzy.getMinScore] and [Fzy.getMaxScore].
 ]=]
 function Fzy.score(config: FzyConfig, needle: string, haystack: string): number
-	local n = string.len(needle)
-	local m = string.len(haystack)
+	local n = #needle
+	local m = #haystack
 
 	if n == 0 or m == 0 or m > config.maxMatchLength or n > m then
 		return MIN_SCORE
-	elseif Fzy.isPerfectMatch(config, needle, haystack) then
-		return MAX_SCORE
-	else
-		local D = {}
-		local M = {}
-		compute(config, needle, haystack, D, M)
-		return M[n][m]
 	end
+	local caseSensitive = config.caseSensitive
+	local normNeedle = if caseSensitive then needle else string.lower(needle)
+	if n == m and normNeedle == (if caseSensitive then haystack else string.lower(haystack)) then
+		return MAX_SCORE
+	end
+	return scoreLowered(config, buffer.fromstring(normNeedle), n, haystack)
 end
 
 --[=[
@@ -298,40 +391,23 @@ end
 	@return number -- the same matching score returned by `score`
 ]=]
 function Fzy.positions(config: FzyConfig, needle: string, haystack: string): ({ number }, number)
-	local n = string.len(needle)
-	local m = string.len(haystack)
+	local n = #needle
+	local m = #haystack
 
 	if n == 0 or m == 0 or m > config.maxMatchLength or n > m then
 		return {}, MIN_SCORE
-	elseif Fzy.isPerfectMatch(config, needle, haystack) then
-		local consecutive = {}
+	end
+	local caseSensitive = config.caseSensitive
+	local normNeedle = if caseSensitive then needle else string.lower(needle)
+	if n == m and normNeedle == (if caseSensitive then haystack else string.lower(haystack)) then
+		local consecutive = table.create(n, 0)
 		for i = 1, n do
 			consecutive[i] = i
 		end
 		return consecutive, MAX_SCORE
 	end
 
-	local D = {}
-	local M = {}
-	compute(config, needle, haystack, D, M)
-
-	local positions = {}
-	local match_required = false
-	local j = m
-	for i = n, 1, -1 do
-		while j >= 1 do
-			if D[i][j] ~= MIN_SCORE and (match_required or D[i][j] == M[i][j]) then
-				match_required = (i ~= 1) and (j ~= 1) and (M[i][j] == D[i - 1][j - 1] + config.consecutiveMatchScore)
-				positions[i] = j
-				j = j - 1
-				break
-			else
-				j = j - 1
-			end
-		end
-	end
-
-	return positions, M[n][m]
+	return positionsLowered(config, buffer.fromstring(normNeedle), n, haystack)
 end
 
 --[=[
@@ -348,11 +424,41 @@ end
 ]=]
 function Fzy.filter(config: FzyConfig, needle: string, haystacks: { string }): { any }
 	local result: { any } = {}
+	local n = #needle
+	local caseSensitive = config.caseSensitive
+	local maxLen = config.maxMatchLength
+	local normNeedle = if caseSensitive then needle else string.lower(needle)
+	local needleChars = table.create(n, "")
+	for i = 1, n do
+		needleChars[i] = string.sub(normNeedle, i, i)
+	end
+	local nBuf = buffer.fromstring(normNeedle)
+	local slower = string.lower
+	local outCount = 0
 
-	for i, line in ipairs(haystacks) do
-		if Fzy.hasMatch(config, needle, line) then
-			local p, s = Fzy.positions(config, needle, line)
-			table.insert(result, { i, p, s } :: { any })
+	for i = 1, #haystacks do
+		local line = haystacks[i]
+		local m = #line
+		if n > m then
+			continue
+		end
+		local normLine = if caseSensitive then line else slower(line)
+		if n == 0 or hasMatchPrepared(needleChars, n, normLine) then
+			local p: { number }
+			local s: number
+			if n == 0 or m == 0 or m > maxLen then
+				p, s = {}, MIN_SCORE
+			elseif n == m and normNeedle == normLine then
+				local consecutive = table.create(n, 0)
+				for k = 1, n do
+					consecutive[k] = k
+				end
+				p, s = consecutive, MAX_SCORE
+			else
+				p, s = positionsLowered(config, nBuf, n, line, normLine)
+			end
+			outCount += 1
+			result[outCount] = { i, p, s } :: { any }
 		end
 	end
 

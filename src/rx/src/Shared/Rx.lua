@@ -370,7 +370,10 @@ end
 function Rx.share<T...>(): Observable.Transformer<T..., T...>
 	return function(source)
 		local shareMaid = Maid.new()
-		local subs: { Subscription.Subscription<T...> } = {}
+		type SubNode = { sub: Subscription.Subscription<T...>, prev: SubNode?, next: SubNode? }
+		local headSub: SubNode? = nil
+		local tailSub: SubNode? = nil
+		local subCount = 0
 
 		local lastFail = UNSET_VALUE
 		local lastComplete = UNSET_VALUE
@@ -381,18 +384,30 @@ function Rx.share<T...>(): Observable.Transformer<T..., T...>
 				lastComplete = UNSET_VALUE
 
 				shareMaid._currentSub = source:Subscribe(function(...)
-					for _, sub: any in subs do
+					local cur = headSub
+					while cur do
+						local nxt = cur.next
+						local sub: any = cur.sub
 						sub:Fire(...)
+						cur = nxt
 					end
 				end, function(...)
 					lastFail = table.pack(...)
-					for _, sub: any in subs do
+					local cur = headSub
+					while cur do
+						local nxt = cur.next
+						local sub: any = cur.sub
 						sub:Fail(...)
+						cur = nxt
 					end
 				end, function(...)
 					lastComplete = table.pack(...)
-					for _, sub: any in subs do
+					local cur = headSub
+					while cur do
+						local nxt = cur.next
+						local sub: any = cur.sub
 						sub:Complete(...)
+						cur = nxt
 					end
 				end)
 			end
@@ -418,17 +433,37 @@ function Rx.share<T...>(): Observable.Transformer<T..., T...>
 				return
 			end
 
-			table.insert(subs, sub)
+			local node: SubNode = { sub = sub, prev = tailSub, next = nil }
+			if tailSub then
+				tailSub.next = node
+			else
+				headSub = node
+			end
+			tailSub = node
+			subCount += 1
 			connectToSourceIfNeeded()
 
+			local removed = false
 			return function()
-				local index = table.find(subs, sub)
-				if index then
-					table.remove(subs, index)
-
-					if #subs == 0 then
-						disconnectFromSource()
-					end
+				if removed then
+					return
+				end
+				removed = true
+				local prevNode = node.prev
+				local nextNode = node.next
+				if prevNode then
+					prevNode.next = nextNode
+				else
+					headSub = nextNode
+				end
+				if nextNode then
+					nextNode.prev = prevNode
+				else
+					tailSub = prevNode
+				end
+				subCount -= 1
+				if subCount == 0 then
+					disconnectFromSource()
 				end
 			end
 		end) :: any
@@ -448,10 +483,14 @@ function Rx.shareReplay<T...>(bufferSize: number?, windowTimeSeconds: number?): 
 
 	local maxBufferSize = bufferSize or math.huge
 	local windowTime = windowTimeSeconds or math.huge
+	local hasWindow = windowTime ~= math.huge
 
 	return function(source)
 		local shareMaid = Maid.new()
-		local subs: { Subscription.Subscription<T...> } = {}
+		type SubNode = { sub: Subscription.Subscription<T...>, prev: SubNode?, next: SubNode? }
+		local headSub: SubNode? = nil
+		local tailSub: SubNode? = nil
+		local subCount = 0
 
 		type Event = {
 			n: number,
@@ -459,16 +498,37 @@ function Rx.shareReplay<T...>(bufferSize: number?, windowTimeSeconds: number?): 
 		}
 
 		local buffer: { Event } = {}
+		local bufHead = 1
+		local bufCount = 0
 		local lastFail = UNSET_VALUE
 		local lastComplete = UNSET_VALUE
 
-		local function getEventsCopy(): { Event }
-			local now = os.clock()
-			local events = {}
+		local function snapshotSubs(): { any }
+			local snap = table.create(subCount)
+			local i = 0
+			local cur = headSub
+			while cur do
+				i += 1
+				snap[i] = cur.sub
+				cur = cur.next
+			end
+			return snap
+		end
 
-			for _, event in buffer do
-				if (now - event.timestamp) <= windowTime then
-					table.insert(events, event)
+		local function getEventsCopy(): { Event }
+			local now = if hasWindow then os.clock() else 0
+			local events = table.create(bufCount)
+			local out = 0
+
+			for k = 0, bufCount - 1 do
+				local slot = bufHead + k
+				if slot > maxBufferSize then
+					slot -= maxBufferSize
+				end
+				local event = buffer[slot]
+				if not hasWindow or (now - event.timestamp) <= windowTime then
+					out += 1
+					events[out] = event
 				end
 			end
 
@@ -478,6 +538,8 @@ function Rx.shareReplay<T...>(bufferSize: number?, windowTimeSeconds: number?): 
 		local function connectToSourceIfNeeded()
 			if not shareMaid._currentSub then
 				buffer = {}
+				bufHead = 1
+				bufCount = 0
 				lastFail = UNSET_VALUE
 				lastComplete = UNSET_VALUE
 				local futureSub: Subscription.Subscription<any>? = nil
@@ -492,39 +554,64 @@ function Rx.shareReplay<T...>(bufferSize: number?, windowTimeSeconds: number?): 
 				end
 
 				futureSub = source:Subscribe(function(...)
-					-- TODO: also prune events by timestamp
-
-					if #buffer + 1 > maxBufferSize then
-						table.remove(buffer, 1) -- O(n), not great.
+					-- Queue before we start, using a dense circular ring buffer for O(1) eviction.
+					local event: any = table.pack(...)
+					if hasWindow then
+						event.timestamp = os.clock()
+					end
+					if bufCount > 0 and bufCount >= maxBufferSize then
+						buffer[bufHead] = event
+						bufHead = if bufHead >= maxBufferSize then 1 else bufHead + 1
+					else
+						bufCount += 1
+						local slot = bufHead + bufCount - 1
+						if slot > maxBufferSize then
+							slot -= maxBufferSize
+						end
+						buffer[slot] = event
 					end
 
-					-- Queue before we start
-					local event: any = table.pack(...)
-					event.timestamp = os.clock()
-					table.insert(buffer, event)
-
-					-- Copy subs so removal doesn't affect replay
-					for _, sub: any in table.clone(subs) do
+					if subCount == 1 and headSub then
+						local sub: any = headSub.sub
 						if sub:IsPending() then
-							sub:Fire(table.unpack(event, 1, event.n))
+							sub:Fire(...)
+						end
+					elseif subCount > 1 then
+						-- Snapshot so removal during emission doesn't affect replay
+						for _, sub: any in snapshotSubs() do
+							if sub:IsPending() then
+								sub:Fire(table.unpack(event, 1, event.n))
+							end
 						end
 					end
 				end, function(...)
 					lastFail = table.pack(...)
 
-					-- Copy subs so removal doesn't affect replay
-					for _, sub: any in table.clone(subs) do
+					if subCount == 1 and headSub then
+						local sub: any = headSub.sub
 						if sub:IsPending() then
 							sub:Fail(...)
+						end
+					elseif subCount > 1 then
+						for _, sub: any in snapshotSubs() do
+							if sub:IsPending() then
+								sub:Fail(...)
+							end
 						end
 					end
 				end, function(...)
 					lastComplete = table.pack(...)
 
-					-- Copy subs so removal doesn't affect replay
-					for _, sub: any in table.clone(subs) do
+					if subCount == 1 and headSub then
+						local sub: any = headSub.sub
 						if sub:IsPending() then
 							sub:Complete(...)
+						end
+					elseif subCount > 1 then
+						for _, sub: any in snapshotSubs() do
+							if sub:IsPending() then
+								sub:Complete(...)
+							end
 						end
 					end
 				end)
@@ -543,6 +630,8 @@ function Rx.shareReplay<T...>(bufferSize: number?, windowTimeSeconds: number?): 
 			shareMaid._currentSub = nil
 
 			buffer = {}
+			bufHead = 1
+			bufCount = 0
 			lastFail = UNSET_VALUE
 			lastComplete = UNSET_VALUE
 		end
@@ -560,23 +649,45 @@ function Rx.shareReplay<T...>(bufferSize: number?, windowTimeSeconds: number?): 
 				return
 			end
 
-			table.insert(subs, sub)
+			local node: SubNode = { sub = sub, prev = tailSub, next = nil }
+			if tailSub then
+				tailSub.next = node
+			else
+				headSub = node
+			end
+			tailSub = node
+			subCount += 1
 
 			-- Firing could lead to re-entrance. Lets just use the buffer as-is.
-			for _, item in getEventsCopy() do
-				sub:Fire(table.unpack(item, 1, item.n))
+			if bufCount > 0 then
+				for _, item in getEventsCopy() do
+					sub:Fire(table.unpack(item, 1, item.n))
+				end
 			end
 
 			connectToSourceIfNeeded()
 
+			local removed = false
 			return function()
-				local index = table.find(subs, sub)
-				if index then
-					table.remove(subs, index)
-
-					if #subs == 0 then
-						disconnectFromSource()
-					end
+				if removed then
+					return
+				end
+				removed = true
+				local prevNode = node.prev
+				local nextNode = node.next
+				if prevNode then
+					prevNode.next = nextNode
+				else
+					headSub = nextNode
+				end
+				if nextNode then
+					nextNode.prev = prevNode
+				else
+					tailSub = prevNode
+				end
+				subCount -= 1
+				if subCount == 0 then
+					disconnectFromSource()
 				end
 			end
 		end) :: any
@@ -1469,11 +1580,14 @@ function Rx.combineLatest<K, V>(observables: Map<K, Observable.Observable<V> | V
 	return Observable.new(function(sub)
 		local unset = 0
 		local latest: Map<K, V> = {}
+		local obsKeys: { K } = {}
+		local obsList: { Observable.Observable<V> } = {}
 
-		-- Instead of caching this, use extra compute here
 		for key, value in observables do
 			if Observable.isObservable(value) then
 				unset += 1
+				obsKeys[unset] = key
+				obsList[unset] = value :: any
 				latest[key] = UNSET_VALUE
 			else
 				latest[key] = value :: V
@@ -1487,8 +1601,6 @@ function Rx.combineLatest<K, V>(observables: Map<K, Observable.Observable<V> | V
 		end
 
 		local pending = unset
-		local maid = Maid.new()
-
 		local function failOnFirst(...)
 			pending -= 1
 			latest = nil :: any
@@ -1503,12 +1615,18 @@ function Rx.combineLatest<K, V>(observables: Map<K, Observable.Observable<V> | V
 			end
 		end
 
-		for key, observer: any in observables do
-			if not Observable.isObservable(observer) then
-				continue
-			end
+		if unset == 1 then
+			local onlyKey = obsKeys[1]
+			return (obsList[1] :: any):Subscribe(function(value)
+				latest[onlyKey] = value
+				sub:Fire(table.freeze(table.clone(latest)))
+			end, failOnFirst, completeOnAllPendingDone)
+		end
 
-			maid:GiveTask(observer:Subscribe(function(value)
+		local maid = Maid.new()
+		for i = 1, unset do
+			local key = obsKeys[i]
+			maid:GiveTask((obsList[i] :: any):Subscribe(function(value)
 				if latest[key] == UNSET_VALUE then
 					unset -= 1
 				end

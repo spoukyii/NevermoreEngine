@@ -28,165 +28,176 @@ SOFTWARE.
 
 local LRUCache = {}
 LRUCache.ClassName = "LRUCache"
+LRUCache.__index = LRUCache
+
+-- indices of tuple: value, prev, next, key, bytes
+local VALUE = 1
+local PREV = 2
+local NEXT = 3
+local KEY = 4
+local BYTES = 5
 
 export type LRUCache = typeof(setmetatable(
-	{} :: {},
 	{} :: {
-		__index: {
-			get: (LRUCache, key: any) -> any,
-			set: (LRUCache, key: any, value: any, bytes: number?) -> (),
-			delete: (LRUCache, key: any) -> (),
-			pairs: (LRUCache) -> ((any, any?) -> (any, any), any, any),
-		},
-	}
+		_maxSize: number,
+		_maxBytes: number?,
+		_size: number,
+		_bytesUsed: number,
+		_map: { [any]: { any } },
+		_newest: { any }?,
+		_oldest: { any }?,
+		_removedTuple: { any }?,
+	},
+	LRUCache
 ))
+
+local function cut(self: LRUCache, tuple: { any })
+	local tuplePrev = tuple[PREV]
+	local tupleNext = tuple[NEXT]
+	tuple[PREV] = nil
+	tuple[NEXT] = nil
+	if tuplePrev and tupleNext then
+		tuplePrev[NEXT] = tupleNext
+		tupleNext[PREV] = tuplePrev
+	elseif tuplePrev then
+		tuplePrev[NEXT] = nil
+		self._oldest = tuplePrev
+	elseif tupleNext then
+		tupleNext[PREV] = nil
+		self._newest = tupleNext
+	else
+		self._newest = nil
+		self._oldest = nil
+	end
+end
+
+local function setNewest(self: LRUCache, tuple: { any })
+	local newest = self._newest
+	if not newest then
+		self._newest = tuple
+		self._oldest = tuple
+	else
+		tuple[NEXT] = newest
+		newest[PREV] = tuple
+		self._newest = tuple
+	end
+end
+
+local function del(self: LRUCache, key: any, tuple: { any })
+	self._map[key] = nil
+	cut(self, tuple)
+	self._size -= 1
+	self._bytesUsed -= (tuple[BYTES] or 0)
+	self._removedTuple = tuple
+end
+
+function LRUCache.get(self: LRUCache, key: any): any
+	local tuple = self._map[key]
+	if not tuple then
+		return nil
+	end
+	if tuple ~= self._newest then
+		cut(self, tuple)
+		setNewest(self, tuple)
+	end
+	return tuple[VALUE]
+end
+
+function LRUCache.set(self: LRUCache, key: any, value: any, bytes: number?): ()
+	local map = self._map
+	local tuple = map[key]
+	if value == nil then
+		if tuple then
+			del(self, key, tuple)
+			self._removedTuple = nil
+		else
+			assert(key ~= nil, "Key may not be nil")
+		end
+		return
+	end
+
+	local maxBytes = self._maxBytes
+	local computedBytes = if maxBytes then (bytes or #(value :: any)) else 0
+	if tuple then
+		local oldBytes = tuple[BYTES] or 0
+		if maxBytes and computedBytes ~= oldBytes then
+			self._bytesUsed -= oldBytes
+			while self._bytesUsed + computedBytes > maxBytes do
+				local oldest = self._oldest
+				if oldest == tuple then
+					oldest = tuple[PREV]
+				end
+				assert(oldest, "not enough storage for cache")
+				del(self, oldest[KEY], oldest)
+			end
+			self._removedTuple = nil
+			self._bytesUsed += computedBytes
+			tuple[BYTES] = computedBytes
+		end
+		tuple[VALUE] = value
+		if tuple ~= self._newest then
+			cut(self, tuple)
+			setNewest(self, tuple)
+		end
+		return
+	end
+
+	local maxSize = self._maxSize
+	while self._size + 1 > maxSize or (maxBytes and self._bytesUsed + computedBytes > maxBytes) do
+		local oldest = self._oldest
+		assert(oldest, "not enough storage for cache")
+		del(self, oldest[KEY], oldest)
+	end
+
+	local tuple1 = self._removedTuple
+	if tuple1 then
+		self._removedTuple = nil
+		tuple1[PREV] = nil
+		tuple1[NEXT] = nil
+	else
+		tuple1 = table.create(5)
+	end
+	map[key] = tuple1
+	tuple1[VALUE] = value
+	tuple1[KEY] = key
+	tuple1[BYTES] = if maxBytes then computedBytes else false
+	self._size += 1
+	self._bytesUsed += computedBytes
+	setNewest(self, tuple1)
+end
+
+function LRUCache.delete(self: LRUCache, key: any): ()
+	self:set(key, nil)
+end
+
+local function mynext(self: LRUCache, prevKey: any): (any, any)
+	local tuple = if prevKey then self._map[prevKey][NEXT] else self._newest
+	if tuple then
+		return tuple[KEY], tuple[VALUE]
+	end
+	return nil
+end
+
+function LRUCache.pairs(self: LRUCache): ((any, any?) -> (any, any), any, any)
+	return mynext :: any, self, nil
+end
+
+LRUCache.__pairs = LRUCache.pairs
 
 function LRUCache.new(maxSize: number, maxBytes: number?): LRUCache
 	assert(maxSize >= 1, "maxSize must be >= 1")
 	assert(not maxBytes or maxBytes >= 1, "maxBytes must be >= 1")
 
-	-- current size
-	local size = 0
-	local bytesUsed = 0
-
-	-- map is a hash map from keys to tuples
-	-- tuple: value, prev, next, key
-	-- prev and next are pointers to tuples
-	local map: { [any]: { any } } = {}
-
-	-- indices of tuple
-	local VALUE = 1
-	local PREV = 2
-	local NEXT = 3
-	local KEY = 4
-	local BYTES = 5
-
-	-- newest and oldest are ends of double-linked list
-	local newest: { any }? = nil -- first
-	local oldest: { any }? = nil -- last
-
-	local removed_tuple: { any }? -- created in del(), removed in set()
-
-	-- remove a tuple from linked list
-	local function cut(tuple: { any })
-		local tuple_prev = tuple[PREV]
-		local tuple_next = tuple[NEXT]
-		tuple[PREV] = nil
-		tuple[NEXT] = nil
-		if tuple_prev and tuple_next then
-			tuple_prev[NEXT] = tuple_next
-			tuple_next[PREV] = tuple_prev
-		elseif tuple_prev then
-			-- tuple is the oldest element
-			tuple_prev[NEXT] = nil
-			oldest = tuple_prev
-		elseif tuple_next then
-			-- tuple is the newest element
-			tuple_next[PREV] = nil
-			newest = tuple_next
-		else
-			-- tuple is the only element
-			newest = nil
-			oldest = nil
-		end
-	end
-
-	-- insert a tuple to the newest end
-	local function setNewest(tuple: { any })
-		if not newest then
-			newest = tuple
-			oldest = tuple
-		else
-			tuple[NEXT] = newest
-			newest[PREV] = tuple
-			newest = tuple
-		end
-	end
-
-	local function del(key: any, tuple: { any }): ()
-		map[key] = nil
-		cut(tuple)
-		size = size - 1
-		bytesUsed = bytesUsed - (tuple[BYTES] or 0)
-		removed_tuple = tuple
-	end
-
-	-- removes elemenets to provide enough memory
-	-- returns last removed element or nil
-	local function makeFreeSpace(bytes: number): ()
-		while size + 1 > maxSize or (maxBytes and bytesUsed + bytes > maxBytes) do
-			assert(oldest, "not enough storage for cache")
-			del(oldest[KEY], oldest)
-		end
-	end
-
-	local function get(_: any, key: any): any
-		local tuple = map[key]
-		if not tuple then
-			return nil
-		end
-		cut(tuple)
-		setNewest(tuple)
-		return tuple[VALUE]
-	end
-
-	local function set(_: any, key: any, value: any, bytes: number?): ()
-		local tuple = map[key]
-		if tuple then
-			del(key, tuple)
-		end
-		if value ~= nil then
-			-- the value is not removed
-			local computedBytes = maxBytes and (bytes or #value) or 0
-			makeFreeSpace(computedBytes)
-			local tuple1 = removed_tuple or {}
-			map[key] = tuple1
-			tuple1[VALUE] = value
-			tuple1[KEY] = key
-			tuple1[BYTES] = maxBytes and computedBytes
-			size = size + 1
-			bytesUsed = bytesUsed + computedBytes
-			setNewest(tuple1)
-		else
-			assert(key ~= nil, "Key may not be nil")
-		end
-		removed_tuple = nil
-	end
-
-	local function delete(_: any, key: any): ()
-		return set(nil, key, nil)
-	end
-
-	local function mynext(_: any, prev_key: any): (any, any)
-		local tuple
-		if prev_key then
-			tuple = map[prev_key][NEXT]
-		else
-			tuple = newest
-		end
-		if tuple then
-			return tuple[KEY], tuple[VALUE]
-		else
-			return nil
-		end
-	end
-
-	-- returns iterator for keys and values
-	local function lru_pairs()
-		return mynext, nil, nil
-	end
-
-	local mt = {
-		__index = {
-			get = get,
-			set = set,
-			delete = delete,
-			pairs = lru_pairs,
-		},
-		__pairs = lru_pairs,
-	}
-
-	return setmetatable({}, mt) :: any
+	return setmetatable({
+		_maxSize = maxSize,
+		_maxBytes = maxBytes,
+		_size = 0,
+		_bytesUsed = 0,
+		_map = {},
+		_newest = nil,
+		_oldest = nil,
+		_removedTuple = nil,
+	}, LRUCache) :: any
 end
 
 return LRUCache
