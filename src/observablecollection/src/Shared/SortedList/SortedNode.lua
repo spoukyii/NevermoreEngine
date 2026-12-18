@@ -60,46 +60,88 @@ function SortedNode.isSortedNode(value: any): boolean
 	return DuckTypeUtils.isImplementation(SortedNode, value)
 end
 
-function SortedNode.IterateNodes<T>(self: SortedNode<T>): SortFunctionUtils.WrappedIterator<number, SortedNode<T>>
-	return coroutine.wrap(function()
-		local stack: { SortedNode<T> } = {}
-		local current: any? = self
-		local index = 1
-
-		while current or #stack > 0 do
-			-- Reach the leftmost node of the current node
-			while current ~= nil do
-				table.insert(stack, current)
-				current = current.left
-			end
-
-			current = table.remove(stack)
-			coroutine.yield(index, current)
-			index += 1
-			current = (current :: any).right
+local function nextInOrder(node: any, stopParent: any): any
+	if node.right ~= nil then
+		local succ = node.right
+		while succ.left ~= nil do
+			succ = succ.left
 		end
-	end) :: any
+		return succ
+	end
+	local cur = node
+	local parent = cur.parent
+	while parent ~= stopParent and parent ~= nil and parent.right == cur do
+		cur = parent
+		parent = cur.parent
+	end
+	return if parent ~= stopParent then parent else nil
+end
+
+function SortedNode.IterateNodes<T>(self: SortedNode<T>): SortFunctionUtils.WrappedIterator<number, SortedNode<T>>
+	local stopParent: any = self.parent
+	local nextNode: any = self
+	while nextNode.left ~= nil do
+		nextNode = nextNode.left
+	end
+	local index = 0
+
+	return function(): any
+		local node = nextNode
+		if node == nil then
+			return nil
+		end
+		nextNode = nextInOrder(node, stopParent)
+		index += 1
+		return index, node
+	end :: any
 end
 
 function SortedNode.IterateData<T>(self: SortedNode<T>): SortFunctionUtils.WrappedIterator<number, T>
-	return coroutine.wrap(function()
-		local stack: { SortedNode<T> } = {}
-		local current: any = self
-		local index = 1
+	local stopParent: any = self.parent
+	local nextNode: any = self
+	while nextNode.left ~= nil do
+		nextNode = nextNode.left
+	end
+	local index = 0
 
-		while current or #stack > 0 do
-			-- Reach the leftmost node of the current node
-			while current ~= nil do
-				table.insert(stack, current)
-				current = current.left
-			end
-
-			local removed: SortedNode<T> = assert(table.remove(stack), "Must have entry")
-			coroutine.yield(index, removed.data)
-			index += 1
-			current = removed.right
+	return function(): any
+		local node = nextNode
+		if node == nil then
+			return nil
 		end
-	end) :: any
+		nextNode = nextInOrder(node, stopParent)
+		index += 1
+		return index, node.data
+	end :: any
+end
+
+local function iterateRange<T>(
+	root: SortedNode<T>,
+	start: number,
+	finish: number?,
+	emitData: boolean
+): SortFunctionUtils.WrappedIterator<number, any>
+	local target: number = ListIndexUtils.toPositiveIndex(root.descendantCount, start)
+	local endTarget: number = ListIndexUtils.toPositiveIndex(root.descendantCount, finish or -1)
+	local nextNode: any = root:FindNodeAtIndex(target)
+	if nextNode == nil then
+		return SortFunctionUtils.emptyIterator :: any
+	end
+	local index = target - 1
+
+	return function(): any
+		local node = nextNode
+		if node == nil then
+			return nil
+		end
+		index += 1
+		if index >= endTarget then
+			nextNode = nil
+		else
+			nextNode = nextInOrder(node, nil)
+		end
+		return index, if emitData then node.data else node
+	end :: any
 end
 
 --[=[
@@ -123,48 +165,31 @@ function SortedNode.IterateNodesRange<T>(
 		return self:IterateNodes()
 	end
 
-	return coroutine.wrap(function()
-		local target: number = ListIndexUtils.toPositiveIndex(self.descendantCount, start)
-		local endTarget: number = ListIndexUtils.toPositiveIndex(self.descendantCount, finish or -1)
-		local current: any? = self:FindNodeAtIndex(target)
+	return iterateRange(self, start, finish, false)
+end
 
-		-- We're out of range
-		if not current then
-			return
-		end
+--[=[
+	Inclusive data iterator like `IterateNodesRange`, emitting node values directly
+	without wrapping a second iterator closure.
 
-		local index: number = target
+	@param start number
+	@param finish number?
+	@return (T) -> ((T, nextIndex: any) -> ...any, T?)
+]=]
+function SortedNode.IterateDataRange<T>(
+	self: SortedNode<T>,
+	start: number,
+	finish: number?
+): SortFunctionUtils.WrappedIterator<number, T>
+	assert(type(start) == "number", "Bad start")
+	assert(type(finish) == "number" or finish == nil, "Bad finish")
+	assert(self.parent == nil, "Should only be called on root")
 
-		while current do
-			coroutine.yield(index, current)
-			index += 1
+	if start == 1 and (finish == nil or finish == -1) then
+		return self:IterateData()
+	end
 
-			if index > endTarget then
-				return
-			end
-
-			-- Emit right most tree first
-			if current.right then
-				for _, value in current.right:IterateNodes() do
-					coroutine.yield(index, value)
-					index += 1
-
-					if index > endTarget then
-						return
-					end
-				end
-			end
-
-			-- Skip all scenarios where we're on the right
-			while current.parent and current:_isOnRight() do
-				current = current.parent
-			end
-
-			current = current.parent
-		end
-
-		return
-	end) :: any
+	return iterateRange(self, start, finish, true)
 end
 
 function SortedNode.FindNodeAtIndex<T>(self: SortedNode<T>, searchIndex: number): SortedNode<T>?

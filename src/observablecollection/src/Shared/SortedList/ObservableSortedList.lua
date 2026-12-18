@@ -180,11 +180,11 @@ function ObservableSortedList.IterateRange<T>(
 	start: number,
 	finish: number
 ): SortFunctionUtils.WrappedIterator<number, T>
-	return coroutine.wrap(function()
-		for index: number, node in self:_iterateNodesRange(start, finish) do
-			coroutine.yield(index, node.data)
-		end
-	end) :: any
+	if self._root then
+		return self._root:IterateDataRange(start, finish)
+	else
+		return SortFunctionUtils.emptyIterator :: any
+	end
 end
 
 function ObservableSortedList._iterateNodes<T>(
