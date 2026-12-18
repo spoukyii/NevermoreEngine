@@ -94,11 +94,11 @@ end
 	@return MaidTask
 ]]
 function Maid.__index(self: Maid, index: any)
-	if Maid[index] then
-		return Maid[index]
-	else
-		return self._tasks[index]
+	local member = Maid[index]
+	if member ~= nil then
+		return member
 	end
+	return self._tasks[index]
 end
 
 --[[
@@ -136,30 +136,30 @@ function Maid.__newindex(self: Maid, index: any, newTask: MaidTask)
 	tasks[index] = newTask
 
 	if job then
-		if typeof(job) == "function" then
+		local jobType = type(job)
+		if jobType == "function" then
 			(job :: any)()
-		elseif typeof(job) == "table" then
+		elseif jobType == "table" then
 			local destructable: any = job
 			if type(destructable.Destroy) == "function" then
 				destructable:Destroy()
 			end
-		elseif typeof(job) == "Instance" then
-			job:Destroy()
-		elseif typeof(job) == "thread" then
+		elseif jobType == "thread" then
 			local cancelled
 			if coroutine.running() ~= job then
-				cancelled = pcall(function()
-					task.cancel(job)
-				end)
+				cancelled = pcall(task.cancel, job)
 			end
 
 			if not cancelled then
-				task.defer(function()
-					task.cancel(job)
-				end)
+				task.defer(task.cancel, job)
 			end
-		elseif typeof(job) == "RBXScriptConnection" then
-			job:Disconnect()
+		else
+			local rbxType = typeof(job)
+			if rbxType == "Instance" then
+				job:Destroy()
+			elseif rbxType == "RBXScriptConnection" then
+				job:Disconnect()
+			end
 		end
 	end
 end
@@ -176,7 +176,8 @@ function Maid.Add<T>(self: Maid, task: T): T
 		error("Task cannot be false or nil", 2)
 	end
 
-	self[#(self._tasks :: any) + 1] = task :: any
+	local tasks = self._tasks :: any
+	tasks[#tasks + 1] = task
 
 	if type(task) == "table" and not task.Destroy then
 		warn("[Maid.Add] - Gave table task without .Destroy\n\n" .. debug.traceback())
@@ -197,8 +198,9 @@ function Maid.GiveTask(self: Maid, task: MaidTask): number
 		error("Task cannot be false or nil", 2)
 	end
 
-	local taskId = #(self._tasks :: any) + 1
-	self[taskId] = task
+	local tasks = self._tasks :: any
+	local taskId = #tasks + 1
+	tasks[taskId] = task
 
 	if type(task) == "table" and not (task :: any).Destroy then
 		warn("[Maid.GiveTask] - Gave table task without .Destroy\n\n" .. debug.traceback())
@@ -253,40 +255,46 @@ function Maid.DoCleaning(self: Maid)
 
 	-- Disconnect all events first as we know this is safe
 	for index, job in tasks do
-		if typeof(job) == "RBXScriptConnection" then
+		if type(job) == "userdata" and typeof(job) == "RBXScriptConnection" then
 			tasks[index] = nil
 			job:Disconnect()
 		end
 	end
 
-	-- Clear out tasks table completely, even if clean up tasks add more tasks to the maid
+	-- Clear out tasks table completely in O(N) using cursor iteration, restarting if cleanup added new keys.
 	local index, job = next(tasks)
 	while job ~= nil do
+		local nextIndex, nextJob = next(tasks, index)
 		tasks[index] = nil
-		if typeof(job) == "function" then
+		local jobType = type(job)
+		if jobType == "function" then
 			(job :: any)()
-		elseif typeof(job) == "table" and type((job :: any).Destroy) == "function" then
-			(job :: any):Destroy()
-		elseif typeof(job) == "Instance" then
-			job:Destroy()
-		elseif typeof(job) == "thread" then
+		elseif jobType == "table" then
+			if type((job :: any).Destroy) == "function" then
+				(job :: any):Destroy()
+			end
+		elseif jobType == "thread" then
 			local cancelled
 			if coroutine.running() ~= job then
-				cancelled = pcall(function()
-					task.cancel(job)
-				end)
+				cancelled = pcall(task.cancel, job)
 			end
 
 			if not cancelled then
-				local toCancel = job
-				task.defer(function()
-					task.cancel(toCancel)
-				end)
+				task.defer(task.cancel, job)
 			end
-		elseif typeof(job) == "RBXScriptConnection" then
-			job:Disconnect()
+		else
+			local rbxType = typeof(job)
+			if rbxType == "Instance" then
+				job:Destroy()
+			elseif rbxType == "RBXScriptConnection" then
+				job:Disconnect()
+			end
 		end
-		index, job = next(tasks)
+		if nextJob ~= nil and tasks[nextIndex] == nextJob then
+			index, job = nextIndex, nextJob
+		else
+			index, job = next(tasks)
+		end
 	end
 end
 

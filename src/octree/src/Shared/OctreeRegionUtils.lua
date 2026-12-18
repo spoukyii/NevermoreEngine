@@ -281,21 +281,29 @@ function OctreeRegionUtils.getNeighborsWithinRadius<T>(
 	-- luacheck: pop
 	assert(maxDepth, "Bad maxDepth")
 
-	local childDiameter = region.size[1] / 2
-	local searchRadiusSquared = OctreeRegionUtils.getSearchRadiusSquared(radius, childDiameter, EPSILON)
-
+	local childHalf = region.size[1] * 0.25
 	local radiusSquared = radius * radius
+	local boxRadius = radius + EPSILON
+	local boxRadiusSquared = boxRadius * boxRadius
 
 	-- for each child
 	for _, childRegion in region.subRegions do
 		local cposition = childRegion.position
-		local cpx, cpy, cpz = cposition[1], cposition[2], cposition[3]
+		local dx = math.abs(px - cposition[1]) - childHalf
+		if dx < 0 then
+			dx = 0
+		end
+		local dy = math.abs(py - cposition[2]) - childHalf
+		if dy < 0 then
+			dy = 0
+		end
+		local dz = math.abs(pz - cposition[3]) - childHalf
+		if dz < 0 then
+			dz = 0
+		end
 
-		local ox, oy, oz = px - cpx, py - cpy, pz - cpz
-		local dist2 = ox * ox + oy * oy + oz * oz
-
-		-- within search radius
-		if dist2 <= searchRadiusSquared then
+		-- within exact AABB-to-sphere search radius
+		if dx * dx + dy * dy + dz * dz <= boxRadiusSquared then
 			if childRegion.depth == maxDepth then
 				for node, _ in childRegion.nodes do
 					local npx, npy, npz = node:GetRawPosition()

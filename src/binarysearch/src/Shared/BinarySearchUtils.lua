@@ -1,3 +1,4 @@
+--!native
 --!strict
 --[=[
 	Binary search implementation for Roblox in pure Lua
@@ -34,8 +35,7 @@ function BinarySearchUtils.spanSearch(list: { number }, t: number): (number?, nu
 	end
 
 	while 1 < h - l do
-		local m = (l + h) / 2
-		m = m - m % 1
+		local m = (l + h) // 2
 
 		if t < list[m] then
 			h = m
@@ -77,8 +77,7 @@ function BinarySearchUtils.spanSearchNodes(list: { any }, index: string, t: numb
 	end
 
 	while 1 < h - l do
-		local m = (l + h) / 2
-		m = m - m % 1
+		local m = (l + h) // 2
 
 		if t < list[m][index] then
 			h = m
@@ -112,8 +111,7 @@ function BinarySearchUtils.spanSearchAnything(n: number, indexFunc: (number) -> 
 	end
 
 	while 1 < h - l do
-		local m = (l + h) / 2
-		m = m - m % 1
+		local m = (l + h) // 2
 
 		if t < indexFunc(m) then
 			h = m

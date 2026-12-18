@@ -104,7 +104,11 @@ end
 	@return ()
 ]=]
 function Spring.Impulse<T>(self: Spring<T>, velocity: T)
-	self.Velocity = (self.Velocity :: any) + velocity
+	local now = self._clock()
+	local position, currentVelocity = self:_positionVelocity(now)
+	self._position0 = position
+	self._velocity0 = (currentVelocity :: any) + velocity
+	self._time0 = now
 end
 
 --[=[
@@ -286,36 +290,44 @@ end
 function Spring._positionVelocity<T>(self: Spring<T>, now: number): (T, T)
 	local p0 = self._position0
 	local v0 = self._velocity0
+	local s: number = self._speed
+	local dt: number = now - self._time0
+	if dt == 0 and s ~= 0 then
+		return p0, v0
+	end
 	local p1 = self._target
 	local d: number = self._damper
-	local s: number = self._speed
 
-	local t: number = s * (now - self._time0)
+	local t: number = s * dt
 	local d2 = d * d
 
 	local h, si, co
 	if d2 < 1 then
 		h = math.sqrt(1 - d2)
 		local ep = math.exp(-d * t) / h
-		co, si = ep * math.cos(h * t), ep * math.sin(h * t)
+		local ht = h * t
+		co, si = ep * math.cos(ht), ep * math.sin(ht)
 	elseif d2 == 1 then
 		h = 1
-		local ep = math.exp(-d * t) / h
+		local ep = math.exp(-t)
 		co, si = ep, ep * t
 	else
 		h = math.sqrt(d2 - 1)
-		local u = math.exp((-d + h) * t) / (2 * h)
-		local v = math.exp((-d - h) * t) / (2 * h)
+		local inv2h = 0.5 / h
+		local u = math.exp((-d + h) * t) * inv2h
+		local v = math.exp((-d - h) * t) * inv2h
 		co, si = u + v, u - v
 	end
 
-	local a0: any = h * co + d * si
-	local a1: any = 1 - (h * co + d * si)
+	local hco = h * co
+	local dsi = d * si
+	local a0: any = hco + dsi
+	local a1: any = 1 - a0
 	local a2: any = si / s
 
-	local b0: any = -s * si
 	local b1: any = s * si
-	local b2: any = h * co - d * si
+	local b0: any = -b1
+	local b2: any = hco - dsi
 
 	-- stylua: ignore
 	return a0 * p0 + a1 * p1 + a2 * v0,
