@@ -237,9 +237,18 @@ end
 	@return any
 ]=]
 function Brio.GetValue<T...>(self: Brio<T...>): T...
-	assert(self.n, "Brio is dead")
+	local n = self.n
+	if not n then
+		error("Brio is dead", 2)
+	end
 
-	return unpack(self :: any, 1, self.n)
+	if n == 1 then
+		return (self :: any)[1]
+	elseif n == 0 then
+		return
+	end
+
+	return unpack(self :: any, 1, n)
 end
 
 --[=[

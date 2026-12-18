@@ -63,13 +63,8 @@ Connection.ClassName = "Connection"
 	@readonly
 	@within Connection
 ]=]
-Connection.__index = function(self, key)
-	if key == "Connected" then
-		return rawget(self, "_prev") ~= nil
-	end
-
-	return Connection[key]
-end
+Connection.Connected = false
+Connection.__index = Connection
 
 export type SignalHandler<T...> = (T...) -> ()
 
@@ -105,6 +100,7 @@ function Connection.new<T...>(
 		_prev = signal,
 		_fn = fn,
 		_next = nextConnection,
+		Connected = true,
 	}, Connection) :: any
 end
 
@@ -226,10 +222,15 @@ end
 	Disconnects all connected events to the signal.
 ]=]
 function Signal.DisconnectAll<T...>(self: Signal<T...>): ()
-	local head = rawget(self :: any, "_next")
+	local head: any = rawget(self :: any, "_next")
+	if not head then
+		return
+	end
+	rawset(self :: any, "_next", false)
 	while head do
-		head:Disconnect()
-		head = rawget(self :: any, "_next")
+		local nextNode = rawget(head, "_next")
+		table.clear(head)
+		head = nextNode
 	end
 end
 
