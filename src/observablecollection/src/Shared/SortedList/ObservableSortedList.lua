@@ -597,12 +597,12 @@ function ObservableSortedList._fireEvents<T>(self: ObservableSortedList<T>)
 		return
 	end
 
-	-- TODO: Prevent Rx.of(itemAdded) stuff in our UI
-	for node in nodesAdded do
-		local anyNode = node :: any
-		-- TODO: Prevent query slow here...?
-		local index = anyNode:GetIndex()
-		self.ItemAdded:Fire(anyNode.data, index, anyNode)
+	if next(nodesAdded) ~= nil and self.ItemAdded:GetConnectionCount() > 0 then
+		for node in nodesAdded do
+			local anyNode = node :: any
+			local index = anyNode:GetIndex()
+			self.ItemAdded:Fire(anyNode.data, index, anyNode)
+		end
 	end
 
 	if not self.Destroy then
@@ -624,41 +624,63 @@ function ObservableSortedList._fireEvents<T>(self: ObservableSortedList<T>)
 		return
 	end
 
-	local effectiveSpans, originalIndexes = self._unifiedTracker:ComputeEffectiveSpans(previousCount, descendantCount)
+	local indexMap = self._indexObservers:GetRawSubscriptionMap()
+	local hasIndexObservers = next(indexMap) ~= nil
+	local hasNodeIndexObservers = self._nodeIndexObservables:HasAnySubscriptions()
 
-	-- We assume there's not that many index observers at once (since you're usually looking for the ordinal first/last)
-	for rawIndex, _ in self._indexObservers:GetRawSubscriptionMap() do
-		local index = ListIndexUtils.toPositiveIndex(descendantCount, rawIndex)
-
-		local shouldFire
-		if rawIndex > 0 then
-			shouldFire = UnifiedChangedSpanTracker.isIndexInSpan(effectiveSpans, index)
-		else
-			shouldFire = UnifiedChangedSpanTracker.isNegativeIndexChanged(originalIndexes, previousCount, rawIndex)
+	if not hasIndexObservers and not hasNodeIndexObservers then
+		self._unifiedTracker:Clear()
+	else
+		local hasNegativeIndexObserver = false
+		if hasIndexObservers then
+			for rawIndex in indexMap do
+				if rawIndex < 0 then
+					hasNegativeIndexObserver = true
+					break
+				end
+			end
 		end
 
-		if not shouldFire then
-			continue
+		local effectiveSpans, originalIndexes =
+			self._unifiedTracker:ComputeEffectiveSpans(previousCount, descendantCount, hasNegativeIndexObserver)
+
+		if hasIndexObservers then
+			-- We assume there's not that many index observers at once (since you're usually looking for the ordinal first/last)
+			for rawIndex, _ in indexMap do
+				local index = ListIndexUtils.toPositiveIndex(descendantCount, rawIndex)
+
+				local shouldFire
+				if rawIndex > 0 then
+					shouldFire = UnifiedChangedSpanTracker.isIndexInSpan(effectiveSpans, index)
+				else
+					shouldFire =
+						UnifiedChangedSpanTracker.isNegativeIndexChanged(originalIndexes, previousCount, rawIndex)
+				end
+
+				if not shouldFire then
+					continue
+				end
+
+				-- A negative slot that fell off the front maps to index <= 0, which the tree cannot look up
+				local node = if index >= 1 then self:_findNodeAtIndex(index) else nil -- O(log n)
+				if node then
+					self._indexObservers:Fire(rawIndex, node.data, node)
+				else
+					self._indexObservers:Fire(rawIndex, nil, nil)
+				end
+			end
 		end
 
-		-- A negative slot that fell off the front maps to index <= 0, which the tree cannot look up
-		local node = if index >= 1 then self:_findNodeAtIndex(index) else nil -- O(log n)
-		if node then
-			self._indexObservers:Fire(rawIndex, node.data, node)
-		else
-			self._indexObservers:Fire(rawIndex, nil, nil)
+		if not self.Destroy then
+			return
 		end
-	end
 
-	if not self.Destroy then
-		return
-	end
-
-	-- We assume there could be a lot of node index observers at once (used for layout order)
-	if self._nodeIndexObservables:HasAnySubscriptions() then
-		for _, span in effectiveSpans do
-			for index, node in self:_iterateNodesRange(span.startIndex, span.endIndex) do
-				self._nodeIndexObservables:Fire(node, index)
+		-- We assume there could be a lot of node index observers at once (used for layout order)
+		if self._nodeIndexObservables:HasAnySubscriptions() then
+			for _, span in effectiveSpans do
+				for index, node in self:_iterateNodesRange(span.startIndex, span.endIndex) do
+					self._nodeIndexObservables:Fire(node, index)
+				end
 			end
 		end
 	end

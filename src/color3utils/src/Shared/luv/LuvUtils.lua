@@ -34,112 +34,145 @@ export type Line = {
 	intercept: number,
 }
 
-local function distance_line_from_origin(line: Line): number
-	return math.abs(line.intercept) / math.sqrt((line.slope * line.slope) + 1)
+local M11, M12, M13 = 3.240969941904521, -1.537383177570093, -0.498610760293
+local M21, M22, M23 = -0.96924363628087, 1.87596750150772, 0.041555057407175
+local M31, M32, M33 = 0.055630079696993, -0.20397695888897, 1.056971514242878
+local MINV11, MINV12, MINV13 = 0.41239079926595, 0.35758433938387, 0.18048078840183
+local MINV21, MINV22, MINV23 = 0.21263900587151, 0.71516867876775, 0.072192315360733
+local MINV31, MINV32, MINV33 = 0.019330818715591, 0.11919477979462, 0.95053215224966
+local REF_Y = 1.0
+local REF_U = 0.19783000664283
+local REF_V = 0.46831999493879
+local KAPPA = 903.2962962
+local EPSILON = 0.0088564516
+
+local B1_T1, B1_T2, B1_B =
+	284517 * M11 - 94839 * M13, 838422 * M13 + 769860 * M12 + 731718 * M11, 632260 * M13 - 126452 * M12
+local B2_T1, B2_T2, B2_B =
+	284517 * M21 - 94839 * M23, 838422 * M23 + 769860 * M22 + 731718 * M21, 632260 * M23 - 126452 * M22
+local B3_T1, B3_T2, B3_B =
+	284517 * M31 - 94839 * M33, 838422 * M33 + 769860 * M32 + 731718 * M31, 632260 * M33 - 126452 * M32
+
+local function boundSub2(l: number): number
+	local lp = l + 16
+	local sub1 = (lp * lp * lp) / 1560896
+	return if sub1 > EPSILON then sub1 else l / KAPPA
 end
 
-local function length_of_ray_until_intersect(theta: number, line: Line): number
-	return line.intercept / (math.sin(theta) - line.slope * math.cos(theta))
+local function fromLinearScalar(c: number): number
+	if c <= 0.0031308 then
+		return 12.92 * c
+	end
+	return 1.055 * (c ^ 0.416666666666666685) - 0.055
+end
+
+local function toLinearScalar(c: number): number
+	if c > 0.04045 then
+		return ((c + 0.055) / 1.055) ^ 2.4
+	end
+	return c / 12.92
 end
 
 function LuvUtils.get_bounds(l: number): { Line }
-	local result: { Line } = {}
-	local sub2
-	local sub1 = ((l + 16) ^ 3) / 1560896
-	if sub1 > LuvUtils.epsilon then
-		sub2 = sub1
-	else
-		sub2 = l / LuvUtils.kappa
-	end
+	local result: { Line } = table.create(6)
+	local sub2 = boundSub2(l)
 
 	for i = 1, 3 do
 		local m1 = LuvUtils.m[i][1]
 		local m2 = LuvUtils.m[i][2]
 		local m3 = LuvUtils.m[i][3]
-
-		for t = 0, 1 do
-			local top1 = (284517 * m1 - 94839 * m3) * sub2
-			local top2 = (838422 * m3 + 769860 * m2 + 731718 * m1) * l * sub2 - 769860 * t * l
-			local bottom = (632260 * m3 - 126452 * m2) * sub2 + 126452 * t
-			table.insert(result, {
-				slope = top1 / bottom,
-				intercept = top2 / bottom,
-			})
-		end
+		local t1 = (284517 * m1 - 94839 * m3) * sub2
+		local t2 = (838422 * m3 + 769860 * m2 + 731718 * m1) * l * sub2
+		local b = (632260 * m3 - 126452 * m2) * sub2
+		result[i * 2 - 1] = { slope = t1 / b, intercept = t2 / b }
+		local b1 = b + 126452
+		result[i * 2] = { slope = t1 / b1, intercept = (t2 - 769860 * l) / b1 }
 	end
 	return result
 end
 
-function LuvUtils.max_safe_chroma_for_l(l: number): number
-	local bounds = LuvUtils.get_bounds(l)
-	local min = 1.7976931348623157e+308
+local function minDistLine(minVal: number, top1: number, top2: number, bottom: number): number
+	local slope = top1 / bottom
+	local intercept = top2 / bottom
+	local length = math.abs(intercept) / math.sqrt(slope * slope + 1)
+	return if length >= 0 and length < minVal then length else minVal
+end
 
-	for i = 1, 6 do
-		local length = distance_line_from_origin(bounds[i])
-		if length >= 0 then
-			min = math.min(min, length)
-		end
-	end
-	return min
+local function minRayLine(
+	minVal: number,
+	sinH: number,
+	cosH: number,
+	top1: number,
+	top2: number,
+	bottom: number
+): number
+	local slope = top1 / bottom
+	local intercept = top2 / bottom
+	local length = intercept / (sinH - slope * cosH)
+	return if length >= 0 and length < minVal then length else minVal
+end
+
+function LuvUtils.max_safe_chroma_for_l(l: number): number
+	local sub2 = boundSub2(l)
+	local lsub2 = l * sub2
+	local tl = 769860 * l
+	local minVal = 1.7976931348623157e+308
+	local t1, t2, b = B1_T1 * sub2, B1_T2 * lsub2, B1_B * sub2
+	minVal = minDistLine(minVal, t1, t2, b)
+	minVal = minDistLine(minVal, t1, t2 - tl, b + 126452)
+	t1, t2, b = B2_T1 * sub2, B2_T2 * lsub2, B2_B * sub2
+	minVal = minDistLine(minVal, t1, t2, b)
+	minVal = minDistLine(minVal, t1, t2 - tl, b + 126452)
+	t1, t2, b = B3_T1 * sub2, B3_T2 * lsub2, B3_B * sub2
+	minVal = minDistLine(minVal, t1, t2, b)
+	minVal = minDistLine(minVal, t1, t2 - tl, b + 126452)
+	return minVal
 end
 
 function LuvUtils.max_safe_chroma_for_lh(l, h: number): number
 	local hrad = h / 360 * math.pi * 2
-	local bounds = LuvUtils.get_bounds(l)
-	local min = 1.7976931348623157e+308
-
-	for i = 1, 6 do
-		local bound = bounds[i]
-		local length = length_of_ray_until_intersect(hrad, bound)
-		if length >= 0 then
-			min = math.min(min, length)
-		end
-	end
-	return min
+	local sinH = math.sin(hrad)
+	local cosH = math.cos(hrad)
+	local sub2 = boundSub2(l)
+	local lsub2 = l * sub2
+	local tl = 769860 * l
+	local minVal = 1.7976931348623157e+308
+	local t1, t2, b = B1_T1 * sub2, B1_T2 * lsub2, B1_B * sub2
+	minVal = minRayLine(minVal, sinH, cosH, t1, t2, b)
+	minVal = minRayLine(minVal, sinH, cosH, t1, t2 - tl, b + 126452)
+	t1, t2, b = B2_T1 * sub2, B2_T2 * lsub2, B2_B * sub2
+	minVal = minRayLine(minVal, sinH, cosH, t1, t2, b)
+	minVal = minRayLine(minVal, sinH, cosH, t1, t2 - tl, b + 126452)
+	t1, t2, b = B3_T1 * sub2, B3_T2 * lsub2, B3_B * sub2
+	minVal = minRayLine(minVal, sinH, cosH, t1, t2, b)
+	minVal = minRayLine(minVal, sinH, cosH, t1, t2 - tl, b + 126452)
+	return minVal
 end
 
 function LuvUtils.dot_product(a: Tuple, b: Tuple): number
-	local sum = 0
-	for i = 1, 3 do
-		sum = sum + a[i] * b[i]
-	end
-	return sum
+	return a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
 end
 
-function LuvUtils.from_linear(c: number): number
-	if c <= 0.0031308 then
-		return 12.92 * c
-	else
-		return 1.055 * (c ^ 0.416666666666666685) - 0.055
-	end
-end
-
-function LuvUtils.to_linear(c: number): number
-	if c > 0.04045 then
-		return ((c + 0.055) / 1.055) ^ 2.4
-	else
-		return c / 12.92
-	end
-end
+LuvUtils.from_linear = fromLinearScalar
+LuvUtils.to_linear = toLinearScalar
 
 function LuvUtils.xyz_to_rgb(tuple: Tuple): Tuple
+	local x, y, z = tuple[1], tuple[2], tuple[3]
 	return {
-		LuvUtils.from_linear(LuvUtils.dot_product(LuvUtils.m[1], tuple)),
-		LuvUtils.from_linear(LuvUtils.dot_product(LuvUtils.m[2], tuple)),
-		LuvUtils.from_linear(LuvUtils.dot_product(LuvUtils.m[3], tuple)),
+		fromLinearScalar(M11 * x + M12 * y + M13 * z),
+		fromLinearScalar(M21 * x + M22 * y + M23 * z),
+		fromLinearScalar(M31 * x + M32 * y + M33 * z),
 	}
 end
 
 function LuvUtils.rgb_to_xyz(tuple: Tuple): Tuple
-	local rgbl = {
-		LuvUtils.to_linear(tuple[1]),
-		LuvUtils.to_linear(tuple[2]),
-		LuvUtils.to_linear(tuple[3]),
-	}
+	local r = toLinearScalar(tuple[1])
+	local g = toLinearScalar(tuple[2])
+	local b = toLinearScalar(tuple[3])
 	return {
-		LuvUtils.dot_product(LuvUtils.minv[1], rgbl),
-		LuvUtils.dot_product(LuvUtils.minv[2], rgbl),
-		LuvUtils.dot_product(LuvUtils.minv[3], rgbl),
+		MINV11 * r + MINV12 * g + MINV13 * b,
+		MINV21 * r + MINV22 * g + MINV23 * b,
+		MINV31 * r + MINV32 * g + MINV33 * b,
 	}
 end
 
@@ -234,15 +267,13 @@ function LuvUtils.lch_to_hsluv(tuple: Tuple): Tuple
 	local L = tuple[1]
 	local C = tuple[2]
 	local H = tuple[3]
-	local max_chroma = LuvUtils.max_safe_chroma_for_lh(L, H)
 	if L > 99.9999999 then
 		return { H, 0, 100 }
 	end
 	if L < 0.00000001 then
 		return { H, 0, 0 }
 	end
-
-	return { H, C / max_chroma * 100, L }
+	return { H, C / LuvUtils.max_safe_chroma_for_lh(L, H) * 100, L }
 end
 
 function LuvUtils.hpluv_to_lch(tuple: Tuple): Tuple
@@ -297,28 +328,112 @@ function LuvUtils.hex_to_rgb(hex: string): Tuple
 	return ret
 end
 
+local function lchScalarsToRgb(L: number, C: number, H: number): Tuple
+	if L == 0 then
+		return { 0, 0, 0 }
+	end
+	local hrad = H / 360.0 * 2 * math.pi
+	local U = math.cos(hrad) * C
+	local V = math.sin(hrad) * C
+	local varU = U / (13 * L) + REF_U
+	local varV = V / (13 * L) + REF_V
+	local Y
+	if L <= 8 then
+		Y = REF_Y * L / KAPPA
+	else
+		local t = (L + 16) / 116
+		Y = REF_Y * (t * t * t)
+	end
+	local X = 0 - (9 * Y * varU) / (((varU - 4) * varV) - varU * varV)
+	local Z = (9 * Y - 15 * varV * Y - varV * X) / (3 * varV)
+	return {
+		fromLinearScalar(M11 * X + M12 * Y + M13 * Z),
+		fromLinearScalar(M21 * X + M22 * Y + M23 * Z),
+		fromLinearScalar(M31 * X + M32 * Y + M33 * Z),
+	}
+end
+
+local function rgbToLchScalars(r0: number, g0: number, b0: number): (number, number, number)
+	local r = toLinearScalar(r0)
+	local g = toLinearScalar(g0)
+	local b = toLinearScalar(b0)
+	local X = MINV11 * r + MINV12 * g + MINV13 * b
+	local Y = MINV21 * r + MINV22 * g + MINV23 * b
+	local Z = MINV31 * r + MINV32 * g + MINV33 * b
+	local L = if Y <= EPSILON then Y / REF_Y * KAPPA else 116 * ((Y / REF_Y) ^ 0.333333333333333315) - 16
+	if L == 0 then
+		return 0, 0, 0
+	end
+	local divider = X + 15 * Y + 3 * Z
+	local varU, varV = 0, 0
+	if divider ~= 0 then
+		varU = 4 * X / divider
+		varV = 9 * Y / divider
+	end
+	local U = 13 * L * (varU - REF_U)
+	local V = 13 * L * (varV - REF_V)
+	local C = math.sqrt(U * U + V * V)
+	local H = 0
+	if C >= 0.00000001 then
+		H = math.atan2(V, U) * 180.0 / 3.1415926535897932
+		if H < 0 then
+			H = 360 + H
+		end
+	end
+	return L, C, H
+end
+
 function LuvUtils.lch_to_rgb(tuple: Tuple): Tuple
-	return LuvUtils.xyz_to_rgb(LuvUtils.luv_to_xyz(LuvUtils.lch_to_luv(tuple)))
+	return lchScalarsToRgb(tuple[1], tuple[2], tuple[3])
 end
 
 function LuvUtils.rgb_to_lch(tuple: Tuple): Tuple
-	return LuvUtils.luv_to_lch(LuvUtils.xyz_to_luv(LuvUtils.rgb_to_xyz(tuple)))
+	local L, C, H = rgbToLchScalars(tuple[1], tuple[2], tuple[3])
+	return { L, C, H }
 end
 
 function LuvUtils.hsluv_to_rgb(tuple: Tuple): Tuple
-	return LuvUtils.lch_to_rgb(LuvUtils.hsluv_to_lch(tuple))
+	local H, S, L = tuple[1], tuple[2], tuple[3]
+	if L > 99.9999999 then
+		return lchScalarsToRgb(100, 0, H)
+	end
+	if L < 0.00000001 then
+		return { 0, 0, 0 }
+	end
+	return lchScalarsToRgb(L, LuvUtils.max_safe_chroma_for_lh(L, H) / 100 * S, H)
 end
 
 function LuvUtils.rgb_to_hsluv(tuple: Tuple): Tuple
-	return LuvUtils.lch_to_hsluv(LuvUtils.rgb_to_lch(tuple))
+	local L, C, H = rgbToLchScalars(tuple[1], tuple[2], tuple[3])
+	if L > 99.9999999 then
+		return { H, 0, 100 }
+	end
+	if L < 0.00000001 then
+		return { H, 0, 0 }
+	end
+	return { H, C / LuvUtils.max_safe_chroma_for_lh(L, H) * 100, L }
 end
 
 function LuvUtils.hpluv_to_rgb(tuple: Tuple): Tuple
-	return LuvUtils.lch_to_rgb(LuvUtils.hpluv_to_lch(tuple))
+	local H, S, L = tuple[1], tuple[2], tuple[3]
+	if L > 99.9999999 then
+		return lchScalarsToRgb(100, 0, H)
+	end
+	if L < 0.00000001 then
+		return { 0, 0, 0 }
+	end
+	return lchScalarsToRgb(L, LuvUtils.max_safe_chroma_for_l(L) / 100 * S, H)
 end
 
 function LuvUtils.rgb_to_hpluv(tuple: Tuple): Tuple
-	return LuvUtils.lch_to_hpluv(LuvUtils.rgb_to_lch(tuple))
+	local L, C, H = rgbToLchScalars(tuple[1], tuple[2], tuple[3])
+	if L > 99.9999999 then
+		return { H, 0, 100 }
+	end
+	if L < 0.00000001 then
+		return { H, 0, 0 }
+	end
+	return { H, C / LuvUtils.max_safe_chroma_for_l(L) * 100, L }
 end
 
 function LuvUtils.hsluv_to_hex(tuple: Tuple): string
