@@ -42,7 +42,15 @@ function ObservableSubscriptionTable.Fire<T...>(self: ObservableSubscriptionTabl
 		return
 	end
 
-	-- Make a copy so we don't have to worry about our last changing
+	if #subs == 1 then
+		local sub: any = subs[1]
+		if sub:IsPending() then
+			task.spawn(sub.Fire, sub, ...)
+		end
+		return
+	end
+
+	-- Make a copy so we don't have to worry about our list changing
 	for _, sub: any in table.clone(subs) do
 		if sub:IsPending() then
 			-- TODO: Use connection here
@@ -82,10 +90,9 @@ function ObservableSubscriptionTable.Complete<T...>(self: ObservableSubscription
 		return
 	end
 
-	local subsToComplete = table.clone(subs)
 	self._subMap[key] = nil
 
-	for _, sub: any in subsToComplete do
+	for _, sub: any in subs do
 		if sub:IsPending() then
 			task.spawn(sub.Complete, sub)
 		end
@@ -103,10 +110,9 @@ function ObservableSubscriptionTable.Fail<T...>(self: ObservableSubscriptionTabl
 		return
 	end
 
-	local subsToFail = table.clone(subs)
 	self._subMap[key] = nil
 
-	for _, sub: any in subsToFail do
+	for _, sub: any in subs do
 		if sub:IsPending() then
 			task.spawn(sub.Fail, sub)
 		end
@@ -145,15 +151,21 @@ function ObservableSubscriptionTable.Observe<T...>(
 				return
 			end
 
-			-- TODO: Linked list
-			local index = table.find(current, sub)
-			if not index then
-				return
-			end
-
-			table.remove(current, index)
-			if #current == 0 then
+			if #current == 1 then
+				if current[1] ~= sub then
+					return
+				end
 				self._subMap[key] = nil
+			else
+				local index = table.find(current, sub)
+				if not index then
+					return
+				end
+
+				table.remove(current, index)
+				if #current == 0 then
+					self._subMap[key] = nil
+				end
 			end
 
 			-- Complete the subscription

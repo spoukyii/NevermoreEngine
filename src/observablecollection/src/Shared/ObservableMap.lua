@@ -19,10 +19,25 @@ local ObservableMap = {}
 ObservableMap.ClassName = "ObservableMap"
 ObservableMap.__index = ObservableMap
 
+local function EMPTY_FUNCTION() end
+local function packKey(key: any, _value: any)
+	return Brio.new(key)
+end
+local function packValue(_key: any, value: any)
+	return Brio.new(value)
+end
+local function packPair(key: any, value: any)
+	return Brio.new(key, value)
+end
+local function isNotNil(value: any): boolean
+	return value ~= nil
+end
+
 export type ObservableMap<TKey, TValue> = typeof(setmetatable(
 	{} :: {
 		_maid: Maid.Maid,
 		_map: { [TKey]: TValue },
+		_count: number,
 		_keySubTable: any, -- ObservableSubscriptionTable.ObservableSubscriptionTable<TKey>,
 		_countValue: ValueObject.ValueObject<number>,
 
@@ -69,6 +84,7 @@ function ObservableMap.new<TKey, TValue>(): ObservableMap<TKey, TValue>
 
 	self._maid = Maid.new()
 	self._map = {}
+	self._count = 0
 
 	self._keySubTable = self._maid:Add(ObservableSubscriptionTable.new())
 	self._countValue = self._maid:Add(ValueObject.new(0, "number"))
@@ -104,9 +120,7 @@ end
 	@return Observable<Brio<TKey>>
 ]=]
 function ObservableMap.ObserveKeysBrio<TKey, TValue>(self: ObservableMap<TKey, TValue>): Observable.Observable<Brio.Brio<TKey>>
-	return self:_observeKeyValueChanged(function(key: TKey, _value: TValue)
-		return Brio.new(key)
-	end) :: any
+	return self:_observeKeyValueChanged(packKey) :: any
 end
 
 --[=[
@@ -114,9 +128,7 @@ end
 	@return Observable<Brio<TKey>>
 ]=]
 function ObservableMap.ObserveValuesBrio<TKey, TValue>(self: ObservableMap<TKey, TValue>): Observable.Observable<Brio.Brio<TValue>>
-	return self:_observeKeyValueChanged(function(_key: TKey, value: TValue)
-		return Brio.new(value)
-	end) :: any
+	return self:_observeKeyValueChanged(packValue) :: any
 end
 
 --[=[
@@ -126,9 +138,7 @@ end
 function ObservableMap.ObservePairsBrio<TKey, TValue>(
 	self: ObservableMap<TKey, TValue>
 ): Observable.Observable<Brio.Brio<(TKey, TValue)>>
-	return self:_observeKeyValueChanged(function(key: TKey, value: TValue)
-		return Brio.new(key, value)
-	end) :: any
+	return self:_observeKeyValueChanged(packPair) :: any
 end
 
 function ObservableMap._observeKeyValueChanged<TKey, TValue>(
@@ -154,10 +164,12 @@ function ObservableMap._observeKeyValueChanged<TKey, TValue>(
 		local conn = self.KeyValueChanged:Connect(handleValue)
 
 		-- Walk a snapshot: inserting keys during a table walk can skip existing ones
-		for key in table.clone(self._map) do
-			local value = self._map[key]
-			if value ~= nil and not emittedKeys[key] then
-				handleValue(key, value)
+		if next(self._map) ~= nil then
+			for key in table.clone(self._map) do
+				local value = self._map[key]
+				if value ~= nil and not emittedKeys[key] then
+					handleValue(key, value)
+				end
 			end
 		end
 
@@ -199,7 +211,7 @@ end
 	@return number
 ]=]
 function ObservableMap.GetCount<TKey, TValue>(self: ObservableMap<TKey, TValue>): number
-	return self._countValue.Value or 0
+	return self._count
 end
 
 ObservableMap.__len = ObservableMap.GetCount
@@ -226,9 +238,7 @@ function ObservableMap.ObserveAtKeyBrio<TKey, TValue>(
 	assert(key ~= nil, "Bad key")
 
 	return self:ObserveAtKey(key):Pipe({
-		RxBrioUtils.switchToBrio(function(value): boolean
-			return value ~= nil
-		end) :: any,
+		RxBrioUtils.switchToBrio(isNotNil) :: any,
 	}) :: any
 end
 
@@ -268,22 +278,29 @@ function ObservableMap.Set<TKey, TValue>(self: ObservableMap<TKey, TValue>, key:
 	local oldValue: TValue? = self._map[key]
 	if oldValue == value then
 		-- no removal since we never added. this is a tad messy.
-		return function() end
+		return EMPTY_FUNCTION
 	end
 
 	self._map[key] = value :: any
 
 	if value == nil then
-		self._countValue.Value = self._countValue.Value - 1
+		local count = self._count - 1
+		self._count = count
+		self._countValue.Value = count
 		self.KeyRemoved:Fire(key)
 	elseif oldValue == nil then
-		self._countValue.Value = self._countValue.Value + 1
+		local count = self._count + 1
+		self._count = count
+		self._countValue.Value = count
 		self.KeyAdded:Fire(key, value)
 	end
 
 	self.KeyValueChanged:Fire(key, value, oldValue)
 	self._keySubTable:Fire(key, value)
 
+	if value == nil then
+		return EMPTY_FUNCTION
+	end
 	return self:_getRemovalCallback(key, value)
 end
 
@@ -314,9 +331,15 @@ end
 	@return { TValue }
 ]=]
 function ObservableMap.GetValueList<TKey, TValue>(self: ObservableMap<TKey, TValue>): { TValue }
-	local list = table.create(self._countValue.Value)
+	local count = self._count
+	if count == 0 then
+		return {}
+	end
+	local list = table.create(count)
+	local i = 0
 	for _, value in self._map do
-		table.insert(list, value)
+		i += 1
+		list[i] = value
 	end
 	return list
 end
@@ -326,9 +349,15 @@ end
 	@return { TKey }
 ]=]
 function ObservableMap.GetKeyList<TKey, TValue>(self: ObservableMap<TKey, TValue>): { TKey }
-	local list = table.create(self._countValue.Value)
+	local count = self._count
+	if count == 0 then
+		return {}
+	end
+	local list = table.create(count)
+	local i = 0
 	for key, _ in self._map do
-		table.insert(list, key)
+		i += 1
+		list[i] = key
 	end
 	return list
 end
@@ -342,7 +371,7 @@ function ObservableMap.ObserveKeyList<TKey, TValue>(self: ObservableMap<TKey, TV
 		local topMaid = Maid.new()
 
 		-- TODO: maybe don't allocate as much here?
-		local keyList = table.create(self._countValue.Value)
+		local keyList = table.create(self._count)
 		for key, _ in self._map do
 			table.insert(keyList, key)
 		end

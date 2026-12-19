@@ -22,7 +22,10 @@ export type ChangedSpan = {
 
 export type UnifiedChangedSpanTracker = typeof(setmetatable(
 	{} :: {
-		_sortedSpans: { ChangedSpan },
+		_opTypes: { ChangedSpanType },
+		_opStarts: { number },
+		_opEnds: { number },
+		_opCount: number,
 	},
 	{} :: typeof({ __index = UnifiedChangedSpanTracker })
 ))
@@ -35,9 +38,24 @@ export type UnifiedChangedSpanTracker = typeof(setmetatable(
 function UnifiedChangedSpanTracker.new(): UnifiedChangedSpanTracker
 	local self: UnifiedChangedSpanTracker = setmetatable({} :: any, UnifiedChangedSpanTracker)
 
-	self._sortedSpans = {}
+	self._opTypes = {}
+	self._opStarts = {}
+	self._opEnds = {}
+	self._opCount = 0
 
 	return self
+end
+
+--[=[
+	Discards all logged mutations without computing spans.
+]=]
+function UnifiedChangedSpanTracker.Clear(self: UnifiedChangedSpanTracker)
+	if self._opCount > 0 then
+		table.clear(self._opTypes)
+		table.clear(self._opStarts)
+		table.clear(self._opEnds)
+		self._opCount = 0
+	end
 end
 
 --[=[
@@ -46,11 +64,11 @@ end
 	@param index number
 ]=]
 function UnifiedChangedSpanTracker.LogRemove(self: UnifiedChangedSpanTracker, index: number)
-	table.insert(self._sortedSpans, {
-		startIndex = index,
-		endIndex = index,
-		type = "remove" :: ChangedSpanType,
-	})
+	local n = self._opCount + 1
+	self._opCount = n
+	self._opTypes[n] = "remove"
+	self._opStarts[n] = index
+	self._opEnds[n] = index
 end
 
 --[=[
@@ -59,11 +77,11 @@ end
 	@param index number
 ]=]
 function UnifiedChangedSpanTracker.LogAdd(self: UnifiedChangedSpanTracker, index: number)
-	table.insert(self._sortedSpans, {
-		startIndex = index,
-		endIndex = index,
-		type = "add" :: ChangedSpanType,
-	})
+	local n = self._opCount + 1
+	self._opCount = n
+	self._opTypes[n] = "add"
+	self._opStarts[n] = index
+	self._opEnds[n] = index
 end
 
 --[=[
@@ -73,70 +91,163 @@ end
 	@param newIndex number
 ]=]
 function UnifiedChangedSpanTracker.LogMove(self: UnifiedChangedSpanTracker, oldIndex: number, newIndex: number)
-	table.insert(self._sortedSpans, {
-		startIndex = oldIndex,
-		endIndex = newIndex,
-		type = "move" :: ChangedSpanType,
-	})
+	local n = self._opCount + 1
+	self._opCount = n
+	self._opTypes[n] = "move"
+	self._opStarts[n] = oldIndex
+	self._opEnds[n] = newIndex
 end
 
 --[=[
 	Computes the effective changed spans and clears internal state.
 
 	Also returns, for each final position, the index that item had before the mutations
-	(0 for a newly added item). Nil when nothing was logged. Negative-index observers use
-	this: slot -k changed iff the item now at that slot is not the item that was there before.
+	(0 for a newly added item). Nil when nothing was logged or when `needOriginalIndexes`
+	is explicitly false. Negative-index observers use this: slot -k changed iff the item
+	now at that slot is not the item that was there before.
 
 	@param previousCount number -- List count before mutations
 	@param currentCount number -- List count after mutations
+	@param needOriginalIndexes boolean? -- Defaults to true; pass false when no negative-index observer exists
 	@return { ChangedSpanTracker.ChangedSpan }
 	@return { number }? -- originalIndexes
 ]=]
 function UnifiedChangedSpanTracker.ComputeEffectiveSpans(
 	self: UnifiedChangedSpanTracker,
 	previousCount: number,
-	currentCount: number
+	currentCount: number,
+	needOriginalIndexes: boolean?
 ): ({ ChangedSpan }, { number }?)
-	local ops = self._sortedSpans
-	self._sortedSpans = {}
-
-	if #ops == 0 then
+	local opCount = self._opCount
+	if opCount == 0 then
 		return {}, nil
 	end
 
-	-- Simulate operations on a virtual list to determine exactly which indices changed.
-	-- Each item starts as its original index (1..previousCount). New items are marked as 0.
-	local items = table.create(previousCount)
-	for i = 1, previousCount do
-		items[i] = i
-	end
+	local opTypes = self._opTypes
+	local opStarts = self._opStarts
+	local opEnds = self._opEnds
+	self._opCount = 0
+	local wantOriginals = needOriginalIndexes ~= false
 
-	-- Track which positions are dirty. Start with positions affected by move ranges,
-	-- since moves indicate the caller knows something changed in that range.
-	local maxIndex = math.max(previousCount, currentCount)
-	local dirty = table.create(maxIndex, false)
-
-	for _, op in ops do
-		if op.type == "remove" then
-			table.remove(items, op.startIndex)
-		elseif op.type == "add" then
-			table.insert(items, op.startIndex, 0)
-		elseif op.type == "move" then
-			local lo = math.min(op.startIndex, op.endIndex)
-			local hi = math.max(op.startIndex, op.endIndex)
-			for i = lo, hi do
-				dirty[i] = true
+	-- Track running count and lowest touched index so fast paths stay exact even on edge inputs.
+	local running = previousCount
+	local minIdx = math.huge
+	local boundsOk = true
+	for k = 1, opCount do
+		local kind = opTypes[k]
+		local s = opStarts[k]
+		local e = opEnds[k]
+		if s < minIdx then
+			minIdx = s
+		end
+		if kind == "add" then
+			if s < 1 or s > running + 1 then
+				boundsOk = false
 			end
-			local item: any = table.remove(items, op.startIndex)
-			table.insert(items, op.endIndex, item)
+			running += 1
+		elseif kind == "remove" then
+			if s < 1 or s > running then
+				boundsOk = false
+			end
+			running -= 1
+		else
+			if e < minIdx then
+				minIdx = e
+			end
+			if s < 1 or s > running or e < 1 or e > running then
+				boundsOk = false
+			end
 		end
 	end
 
+	-- Fast O(1) span path for empty->filled or filled->empty transitions (avoids O(N^2) table.insert/remove).
+	if boundsOk and previousCount == 0 and running == currentCount then
+		table.clear(opTypes)
+		table.clear(opStarts)
+		table.clear(opEnds)
+		local spans: { ChangedSpan } = if currentCount > 0
+			then { table.freeze({ startIndex = 1, endIndex = currentCount, type = "move" :: ChangedSpanType }) }
+			else {}
+		return spans, if wantOriginals then table.create(currentCount, 0) else nil
+	end
+	if boundsOk and currentCount == 0 and running == 0 then
+		table.clear(opTypes)
+		table.clear(opStarts)
+		table.clear(opEnds)
+		local spans: { ChangedSpan } = if previousCount > 0
+			then { table.freeze({ startIndex = 1, endIndex = previousCount, type = "move" :: ChangedSpanType }) }
+			else {}
+		return spans, if wantOriginals then {} else nil
+	end
+
+	-- Fast O(1) span path for a single mutation when no caller needs the originalIndexes array.
+	if boundsOk and opCount == 1 and not wantOriginals and running == currentCount then
+		local kind = opTypes[1]
+		local s = opStarts[1]
+		local e = opEnds[1]
+		table.clear(opTypes)
+		table.clear(opStarts)
+		table.clear(opEnds)
+		local lo, hi
+		if kind == "add" then
+			lo, hi = s, currentCount
+		elseif kind == "remove" then
+			lo, hi = s, previousCount
+		else
+			lo = if s < e then s else e
+			hi = if s > e then s else e
+		end
+		local spans: { ChangedSpan } = if lo <= hi
+			then { table.freeze({ startIndex = lo, endIndex = hi, type = "move" :: ChangedSpanType }) }
+			else {}
+		return spans, nil
+	end
+
+	-- Simulate only from minIdx onward when originalIndexes is not requested (indices 1..offset are invariant).
+	local offset = if boundsOk
+			and not wantOriginals
+			and minIdx > 1
+			and minIdx <= previousCount + 1
+		then minIdx - 1
+		else 0
+	local simPrev = previousCount - offset
+	local simMax = math.max(previousCount, currentCount) - offset
+
+	local items = table.create(simPrev)
+	for i = 1, simPrev do
+		items[i] = offset + i
+	end
+
+	local dirty = table.create(simMax, false)
+
+	for k = 1, opCount do
+		local kind = opTypes[k]
+		local s = opStarts[k] - offset
+		if kind == "remove" then
+			table.remove(items, s)
+		elseif kind == "add" then
+			table.insert(items, s, 0)
+		elseif kind == "move" then
+			local e = opEnds[k] - offset
+			local lo = if s < e then s else e
+			local hi = if s > e then s else e
+			for i = lo, hi do
+				dirty[i] = true
+			end
+			local item: any = table.remove(items, s)
+			table.insert(items, e, item)
+		end
+	end
+
+	table.clear(opTypes)
+	table.clear(opStarts)
+	table.clear(opEnds)
+
 	-- Also mark any position where the item differs from the original
 	local finalCount = #items
-	for i = 1, maxIndex do
+	for i = 1, simMax do
 		if not dirty[i] then
-			dirty[i] = i > finalCount or items[i] ~= i
+			dirty[i] = i > finalCount or items[i] ~= offset + i
 		end
 	end
 
@@ -144,10 +255,10 @@ function UnifiedChangedSpanTracker.ComputeEffectiveSpans(
 	local result: { ChangedSpan } = {}
 	local spanStart: number? = nil
 
-	for i = 1, maxIndex do
+	for i = 1, simMax do
 		if dirty[i] then
 			if not spanStart then
-				spanStart = i
+				spanStart = offset + i
 			end
 		else
 			if spanStart then
@@ -155,7 +266,7 @@ function UnifiedChangedSpanTracker.ComputeEffectiveSpans(
 					result,
 					table.freeze({
 						startIndex = spanStart,
-						endIndex = i - 1,
+						endIndex = offset + i - 1,
 						type = "move" :: ChangedSpanType,
 					})
 				)
@@ -169,13 +280,13 @@ function UnifiedChangedSpanTracker.ComputeEffectiveSpans(
 			result,
 			table.freeze({
 				startIndex = spanStart,
-				endIndex = maxIndex,
+				endIndex = offset + simMax,
 				type = "move" :: ChangedSpanType,
 			})
 		)
 	end
 
-	return result, items
+	return result, if wantOriginals then items else nil
 end
 
 --[=[

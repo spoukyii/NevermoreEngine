@@ -53,6 +53,20 @@ function DependencyUtils.findDependency(
 	return nil
 end
 
+local function resolveObjectValue(item: Instance): Instance?
+	local linked = (item :: ObjectValue).Value
+	if linked then
+		if linked:IsA("ModuleScript") or linked:IsA("Folder") then
+			return linked
+		else
+			warn("[DependencyUtils] - Bad link value type")
+		end
+	else
+		warn(string.format("[DependencyUtils] - Nothing linked on %s", item:GetFullName()))
+	end
+	return nil
+end
+
 function DependencyUtils.iterModules(
 	packageInst: Instance,
 	ancestorReplicationType: ReplicationType.ReplicationType
@@ -60,113 +74,191 @@ function DependencyUtils.iterModules(
 	assert(typeof(packageInst) == "Instance", "Bad packageInst")
 	assert(ReplicationTypeUtils.isReplicationType(ancestorReplicationType), "Bad ancestorReplicationType")
 
-	return coroutine.wrap(function(): any
-		if packageInst:IsA("ModuleScript") then
-			coroutine.yield(packageInst, ancestorReplicationType)
-			return
+	if packageInst:IsA("ModuleScript") then
+		local emitted = false
+		return function(): any
+			if emitted then
+				return nil
+			end
+			emitted = true
+			return packageInst, ancestorReplicationType
 		end
+	end
 
-		-- Iterate over the package contents
-		for _, item in packageInst:GetChildren() do
-			local itemName: string = item.Name
-			local itemReplicationType: ReplicationType.ReplicationType =
-				ReplicationTypeUtils.getFolderReplicationType(itemName, ancestorReplicationType)
+	local stackInst: { Instance } = { packageInst }
+	local stackRepl: { ReplicationType.ReplicationType } = { ancestorReplicationType }
+	local top = 1
+	local getFolderReplicationType = ReplicationTypeUtils.getFolderReplicationType
 
-			if itemName ~= "node_modules" then
-				for result, resultReplicationType in DependencyUtils.iterModules(item, itemReplicationType) do
-					coroutine.yield(result, resultReplicationType)
+	return function(): any
+		while top > 0 do
+			local current = stackInst[top]
+			local repl = stackRepl[top]
+			stackInst[top] = nil
+			stackRepl[top] = nil
+			top -= 1
+
+			if current:IsA("ModuleScript") then
+				return current, repl
+			end
+
+			local children = current:GetChildren()
+			for i = #children, 1, -1 do
+				local item = children[i]
+				local itemName = item.Name
+				if itemName ~= "node_modules" then
+					top += 1
+					stackInst[top] = item
+					stackRepl[top] = getFolderReplicationType(itemName, repl)
 				end
 			end
 		end
 
-		return
-	end) :: any
+		return nil
+	end
 end
 
 function DependencyUtils.iterPackages(requester: Instance): () -> Instance
 	assert(typeof(requester) == "Instance", "Bad requester")
 
-	return coroutine.wrap(function(): any
-		for nodeModules in DependencyUtils.iterNodeModulesUp(requester) do
-			coroutine.yield(nodeModules.Parent)
+	local current: Instance? = requester
+	local children: { Instance }? = nil
+	local childIndex = 0
+	local groupChildren: { Instance }? = nil
+	local groupIndex = 0
 
-			for packageInst in DependencyUtils.iterPackagesInModuleModules(nodeModules) do
-				coroutine.yield(packageInst)
+	return function(): any
+		while true do
+			if groupChildren ~= nil then
+				while groupIndex < #groupChildren do
+					groupIndex += 1
+					local child = groupChildren[groupIndex]
+					if child:IsA("ModuleScript") or child:IsA("Folder") then
+						return child
+					elseif child:IsA("ObjectValue") then
+						local linked = resolveObjectValue(child)
+						if linked ~= nil then
+							return linked
+						end
+					end
+				end
+				groupChildren = nil
 			end
-		end
 
-		return
-	end)
+			if children ~= nil then
+				while childIndex < #children do
+					childIndex += 1
+					local item = children[childIndex]
+					if item:IsA("Folder") then
+						if string.byte(item.Name, 1) == 64 then
+							groupChildren = item:GetChildren()
+							groupIndex = 0
+							break
+						else
+							return item
+						end
+					elseif item:IsA("ModuleScript") then
+						return item
+					elseif item:IsA("ObjectValue") then
+						local linked = resolveObjectValue(item)
+						if linked ~= nil then
+							return linked
+						end
+					end
+				end
+				if groupChildren ~= nil then
+					continue
+				end
+				children = nil
+			end
+
+			while current ~= nil do
+				local node = current
+				current = node.Parent
+				local found = node:FindFirstChild("node_modules")
+				if found and found:IsA("Folder") then
+					children = found:GetChildren()
+					childIndex = 0
+					return found.Parent
+				end
+			end
+
+			return nil
+		end
+	end
 end
 
 function DependencyUtils.iterNodeModulesUp(module: Instance): () -> Instance
 	assert(typeof(module) == "Instance", "Bad module")
 
-	return coroutine.wrap(function(): any
-		local found = module:FindFirstChild("node_modules")
-		if found and found:IsA("Folder") then
-			coroutine.yield(found)
-		end
-
-		local current: Instance? = module.Parent
-		while current do
-			found = current:FindFirstChild("node_modules")
+	local current: Instance? = module
+	return function(): any
+		while current ~= nil do
+			local node = current
+			current = node.Parent
+			local found = node:FindFirstChild("node_modules")
 			if found and found:IsA("Folder") then
-				coroutine.yield(found)
+				return found
 			end
-			current = current.Parent :: Instance?
 		end
-
-		return
-	end)
+		return nil
+	end
 end
 
 function DependencyUtils.iterPackagesInModuleModules(nodeModules: Instance): () -> Instance
-	return coroutine.wrap(function(): any
-		for _, item in nodeModules:GetChildren() do
-			if item:IsA("Folder") then
-				if DependencyUtils.isPackageGroup(item.Name) then
-					for _, child in item:GetChildren() do
-						if child:IsA("ModuleScript") or child:IsA("Folder") then
-							coroutine.yield(child)
-						elseif child:IsA("ObjectValue") then
-							local linked = child.Value
-							if linked then
-								if linked:IsA("ModuleScript") or linked:IsA("Folder") then
-									coroutine.yield(linked)
-								else
-									warn("[DependencyUtils] - Bad link value type")
-								end
-							else
-								warn(string.format("[DependencyUtils] - Nothing linked on %s", child:GetFullName()))
-							end
+	local children = nodeModules:GetChildren()
+	local childIndex = 0
+	local groupChildren: { Instance }? = nil
+	local groupIndex = 0
+
+	return function(): any
+		while true do
+			if groupChildren ~= nil then
+				while groupIndex < #groupChildren do
+					groupIndex += 1
+					local child = groupChildren[groupIndex]
+					if child:IsA("ModuleScript") or child:IsA("Folder") then
+						return child
+					elseif child:IsA("ObjectValue") then
+						local linked = resolveObjectValue(child)
+						if linked ~= nil then
+							return linked
 						end
 					end
-				else
-					coroutine.yield(item)
 				end
-			elseif item:IsA("ModuleScript") then
-				coroutine.yield(item)
-			elseif item:IsA("ObjectValue") then
-				local linked = item.Value
-				if linked then
-					if linked:IsA("ModuleScript") or linked:IsA("Folder") then
-						coroutine.yield(linked)
+				groupChildren = nil
+			end
+
+			while childIndex < #children do
+				childIndex += 1
+				local item = children[childIndex]
+				if item:IsA("Folder") then
+					if string.byte(item.Name, 1) == 64 then
+						groupChildren = item:GetChildren()
+						groupIndex = 0
+						break
 					else
-						warn("[DependencyUtils] - Bad link value type")
+						return item
 					end
-				else
-					warn(string.format("[DependencyUtils] - Nothing linked on %s", item:GetFullName()))
+				elseif item:IsA("ModuleScript") then
+					return item
+				elseif item:IsA("ObjectValue") then
+					local linked = resolveObjectValue(item)
+					if linked ~= nil then
+						return linked
+					end
 				end
 			end
-		end
 
-		return
-	end)
+			if groupChildren == nil then
+				return nil
+			end
+		end
+	end
 end
 
 function DependencyUtils.isPackageGroup(itemName: string): boolean
-	return string.sub(itemName, 1, 1) == "@"
+	return string.byte(itemName, 1) == 64
 end
 
 return DependencyUtils

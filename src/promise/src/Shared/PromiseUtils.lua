@@ -11,6 +11,26 @@ local Signal = require("Signal")
 
 local PromiseUtils = {}
 
+local function resolveEmpty(resolve)
+	resolve()
+end
+
+local function invertFulfilled(...)
+	return Promise.rejected(...)
+end
+
+local function invertRejected(...)
+	return Promise.resolved(...)
+end
+
+local function invertResults(ok: boolean, ...: any): Promise.Promise<...any>
+	if ok then
+		return Promise.rejected(...)
+	else
+		return Promise.resolved(...)
+	end
+end
+
 --[=[
 	Settles with the first of the given promises to settle, resolving if it resolved or rejecting if
 	it rejected. Also available as [PromiseUtils.race].
@@ -56,9 +76,7 @@ PromiseUtils.race = PromiseUtils.any
 function PromiseUtils.delayed(seconds: number): Promise.Promise<()>
 	assert(type(seconds) == "number", "Bad seconds")
 
-	return Promise.delay(seconds, function(resolve)
-		resolve()
-	end)
+	return Promise.delay(seconds, resolveEmpty)
 end
 
 --[=[
@@ -73,34 +91,66 @@ end
 	@return Promise<T>
 ]=]
 function PromiseUtils.all<T>(promises: { Promise.Promise<T> }): Promise.Promise<...T>
-	if #promises == 0 then
+	local count = #promises
+	if count == 0 then
 		return Promise.resolved()
-	elseif #promises == 1 then
+	elseif count == 1 then
 		return promises[1]
 	end
 
-	local remainingCount = #promises
-	local returnPromise: Promise.Promise<...T> = Promise.new()
-	local results = {}
+	local remainingCount = 0
+	local returnPromise: Promise.Promise<...T>? = nil
+	local results = table.create(count)
 	local allFulfilled = true
+	local loopDone = false
 
-	local function syncronize(index: number, isFullfilled: boolean)
+	local function synchronize(index: number, isFulfilled: boolean)
 		return function(value)
-			allFulfilled = allFulfilled and isFullfilled
+			allFulfilled = allFulfilled and isFulfilled
 			results[index] = value
-			remainingCount = remainingCount - 1
-			if remainingCount == 0 then
-				local method = allFulfilled and "Resolve" or "Reject"
-				returnPromise[method](returnPromise, unpack(results, 1, #promises))
+			remainingCount -= 1
+			if remainingCount == 0 and loopDone then
+				if allFulfilled then
+					(returnPromise :: any):Resolve(table.unpack(results, 1, count))
+				else
+					(returnPromise :: any):Reject(table.unpack(results, 1, count))
+				end
 			end
 		end
 	end
 
-	for index, promise: any in promises do
-		promise:Then(syncronize(index, true), syncronize(index, false))
+	for index = 1, count do
+		local promise: any = promises[index]
+		if promise:IsPending() then
+			if not returnPromise then
+				returnPromise = Promise.new()
+			end
+			remainingCount += 1
+			promise:Then(synchronize(index, true), synchronize(index, false))
+		else
+			local ok, value = promise:GetResults()
+			allFulfilled = allFulfilled and ok
+			results[index] = value
+		end
 	end
 
-	return returnPromise
+	loopDone = true
+	if remainingCount == 0 then
+		if returnPromise then
+			if allFulfilled then
+				(returnPromise :: any):Resolve(table.unpack(results, 1, count))
+			else
+				(returnPromise :: any):Reject(table.unpack(results, 1, count))
+			end
+			return returnPromise
+		elseif allFulfilled then
+			return Promise.resolved(table.unpack(results, 1, count))
+		else
+			return Promise.rejected(table.unpack(results, 1, count))
+		end
+	end
+
+	return returnPromise :: Promise.Promise<...T>
 end
 
 --[=[
@@ -110,33 +160,32 @@ end
 	@param promises { Promise<T> }
 ]=]
 function PromiseUtils.firstSuccessOrLastFailure<T...>(promises: { Promise.Promise<T...> }): Promise.Promise<T...>
-	if #promises == 0 then
+	local count = #promises
+	if count == 0 then
 		return Promise.resolved()
-	elseif #promises == 1 then
+	elseif count == 1 then
 		return promises[1]
 	end
 
-	local remainingCount: number = #promises
+	local remainingCount: number = count
 	local returnPromise: Promise.Promise<T...> = Promise.new()
 
-	local function syncronize(isFullfilled)
-		return function(...)
-			remainingCount = remainingCount - 1
-
-			if isFullfilled then
-				return returnPromise:Resolve(...)
-			end
-
-			if remainingCount == 0 then
-				return returnPromise:Reject(...)
-			end
-
-			return
-		end
+	local function onFulfilled(...)
+		remainingCount -= 1
+		return returnPromise:Resolve(...)
 	end
 
-	for _, promise: any in promises do
-		promise:Then(syncronize(true), syncronize(false))
+	local function onRejected(...)
+		remainingCount -= 1
+		if remainingCount == 0 then
+			return returnPromise:Reject(...)
+		end
+		return
+	end
+
+	for index = 1, count do
+		local promise: any = promises[index]
+		promise:Then(onFulfilled, onRejected)
 	end
 
 	return returnPromise
@@ -156,35 +205,62 @@ end
 function PromiseUtils.combine(stateTable: any): Promise.Promise<any>
 	assert(type(stateTable) == "table", "Bad stateTable")
 
+	local sawPromise = false
 	local remainingCount = 0
+	local allFulfilled = true
+	local sawRejectionValue = false
 	local results = {}
+	local pendingKeys: { any }? = nil
+
+	local function recordSettled(key: any, ok: boolean, value: any, ...)
+		allFulfilled = allFulfilled and ok
+		if not ok and (value ~= nil or select("#", ...) > 0) then
+			sawRejectionValue = true
+		end
+		results[key] = value
+	end
 
 	for key, value in stateTable do
 		if Promise.isPromise(value) then
-			remainingCount = remainingCount + 1
+			sawPromise = true
+			if (value :: any):IsPending() then
+				remainingCount += 1
+				if not pendingKeys then
+					pendingKeys = { key }
+				else
+					pendingKeys[#pendingKeys + 1] = key
+				end
+			else
+				recordSettled(key, (value :: any):GetResults())
+			end
 		else
 			results[key] = value
 		end
 	end
 
-	if remainingCount == 0 then
+	if not sawPromise then
 		return Promise.resolved(stateTable)
 	end
 
+	if remainingCount == 0 then
+		if allFulfilled then
+			return Promise.resolved(results)
+		elseif sawRejectionValue then
+			return Promise.rejected(results)
+		else
+			return Promise.rejected()
+		end
+	end
+
 	local returnPromise = Promise.new()
-	local allFulfilled = true
-	local sawRejectionValue = false
+	local loopDone = false
 
-	local function syncronize(key, isFullfilled)
+	local function synchronize(key, isFulfilled)
 		return function(value, ...)
-			allFulfilled = allFulfilled and isFullfilled
-			if not isFullfilled and (value ~= nil or select("#", ...) > 0) then
-				sawRejectionValue = true
-			end
-			results[key] = value
-			remainingCount = remainingCount - 1
+			recordSettled(key, isFulfilled, value, ...)
+			remainingCount -= 1
 
-			if remainingCount == 0 then
+			if remainingCount == 0 and loopDone then
 				if allFulfilled then
 					returnPromise:Resolve(results)
 				elseif sawRejectionValue then
@@ -196,9 +272,18 @@ function PromiseUtils.combine(stateTable: any): Promise.Promise<any>
 		end
 	end
 
-	for key, value in stateTable do
-		if Promise.isPromise(value) then
-			value:Then(syncronize(key, true), syncronize(key, false))
+	for _, key in pendingKeys :: { any } do
+		stateTable[key]:Then(synchronize(key, true), synchronize(key, false))
+	end
+
+	loopDone = true
+	if remainingCount == 0 then
+		if allFulfilled then
+			returnPromise:Resolve(results)
+		elseif sawRejectionValue then
+			returnPromise:Reject(results)
+		else
+			returnPromise:Reject()
 		end
 	end
 
@@ -214,18 +299,9 @@ end
 ]=]
 function PromiseUtils.invert<T...>(promise: Promise.Promise<T...>): Promise.Promise<T...>
 	if promise:IsPending() then
-		return promise:Then(function(...)
-			return Promise.rejected(...)
-		end, function(...)
-			return Promise.resolved(...)
-		end)
+		return promise:Then(invertFulfilled, invertRejected)
 	else
-		local results = { promise:GetResults() }
-		if results[1] then
-			return Promise.rejected(unpack(results, 2))
-		else
-			return Promise.resolved(unpack(results, 2))
-		end
+		return invertResults(promise:GetResults())
 	end
 end
 

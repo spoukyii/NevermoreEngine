@@ -30,6 +30,14 @@ local RAW_MEMBERS = {
 	_maid = true,
 	_instance = true,
 	_remoteObjects = true,
+	_eventObjects = true,
+	_functionObjects = true,
+	_eventNames = true,
+	_functionNames = true,
+	_clientEvents = true,
+	_clientFunctions = true,
+	_clientContainer = true,
+	_members = true,
 	_container = true,
 	_defaultRemotingRealm = true,
 }
@@ -61,6 +69,14 @@ export type Remoting = typeof(setmetatable(
 		_instance: Instance,
 		_name: string,
 		_remoteObjects: { [string]: RemoteEvent | BindableEvent | RemoteFunction },
+		_eventObjects: { [string]: RemoteEvent | BindableEvent },
+		_functionObjects: { [string]: RemoteFunction | BindableFunction },
+		_eventNames: { [string]: string },
+		_functionNames: { [string]: string },
+		_clientEvents: { [string]: RemoteEvent | BindableEvent },
+		_clientFunctions: { [string]: RemoteFunction | BindableFunction },
+		_clientContainer: Folder | false,
+		_members: { [string]: RemotingMember.RemotingMember },
 		_container: Folder?,
 		_remotingRealm: RemotingRealms.RemotingRealm,
 		_useDummyObject: boolean,
@@ -143,15 +159,33 @@ function Remoting.new(instance: Instance, name: string, remotingRealm: RemotingR
 
 	self._remoteFolderName = string.format("%sRemotes", self._name)
 	self._remoteObjects = {}
+	self._eventObjects = {}
+	self._functionObjects = {}
+	self._eventNames = {}
+	self._functionNames = {}
+	self._clientEvents = {}
+	self._clientFunctions = {}
+	self._clientContainer = false
+	self._members = {}
 
 	return self
 end
 
 (Remoting :: any).__index = function(self, index)
-	if Remoting[index] then
-		return Remoting[index]
+	local method = Remoting[index]
+	if method ~= nil then
+		return method
 	elseif RAW_MEMBERS[index] then
 		return rawget(self :: any, index)
+	elseif type(index) == "string" then
+		local members = rawget(self :: any, "_members")
+		local cached = members[index]
+		if cached ~= nil then
+			return cached
+		end
+		local member = RemotingMember.new(self, index, rawget(self :: any, "_remotingRealm"))
+		members[index] = member
+		return member
 	else
 		return RemotingMember.new(self, index, self._remotingRealm)
 	end
@@ -518,6 +552,38 @@ function Remoting.FireAllClientsExcept(self: Remoting, memberName: string, exclu
 	end
 end
 
+local function findExistingClientRemote(
+	self: Remoting,
+	cacheKey: string,
+	childName: string,
+	cache: { [string]: any }
+): any?
+	local instance = self._instance
+	local folderName = self._remoteFolderName
+	local container = self._clientContainer
+	if not container or container.Parent ~= instance or container.Name ~= folderName then
+		container = instance:FindFirstChild(folderName) :: any
+		self._clientContainer = if container then container else false
+	end
+
+	if not container then
+		return nil
+	end
+
+	local cached = cache[cacheKey]
+	if cached and cached.Parent == container and cached.Name == childName then
+		return cached
+	end
+
+	local found = (container :: Instance):FindFirstChild(childName)
+	if found then
+		cache[cacheKey] = found
+	elseif cached then
+		cache[cacheKey] = nil
+	end
+	return found
+end
+
 --[=[
 	Fires the server
 
@@ -528,6 +594,27 @@ end
 function Remoting.FireServer(self: Remoting, memberName: string, ...)
 	assert(type(memberName) == "string", "Bad memberName")
 	assert(self._remotingRealm == RemotingRealms.CLIENT, "FireServer must be called on client")
+
+	if self._useDummyObject then
+		local dummyKey = self:_getDummyMemberName(memberName, "OnServerEvent")
+		local bindableEvent =
+			findExistingClientRemote(self, dummyKey, dummyKey .. REMOTE_EVENT_SUFFIX, self._clientEvents)
+		if bindableEvent then
+			bindableEvent:Fire(Players.LocalPlayer or PlayerMock.getMockedLocalPlayer(), ...)
+			return
+		end
+	else
+		local eventName = self._eventNames[memberName]
+		if not eventName then
+			eventName = memberName .. REMOTE_EVENT_SUFFIX
+			self._eventNames[memberName] = eventName
+		end
+		local remoteEvent = findExistingClientRemote(self, memberName, eventName, self._clientEvents)
+		if remoteEvent then
+			remoteEvent:FireServer(...)
+			return
+		end
+	end
 
 	self:PromiseFireServer(memberName, ...):Catch(function(err)
 		if err ~= nil then
@@ -553,6 +640,27 @@ end
 function Remoting.PromiseFireServer(self: Remoting, memberName: string, ...)
 	assert(type(memberName) == "string", "Bad memberName")
 	assert(self._remotingRealm == RemotingRealms.CLIENT, "PromiseFireServer must be called on client")
+
+	if self._useDummyObject then
+		local dummyKey = self:_getDummyMemberName(memberName, "OnServerEvent")
+		local bindableEvent =
+			findExistingClientRemote(self, dummyKey, dummyKey .. REMOTE_EVENT_SUFFIX, self._clientEvents)
+		if bindableEvent then
+			bindableEvent:Fire(Players.LocalPlayer or PlayerMock.getMockedLocalPlayer(), ...)
+			return Promise.resolved()
+		end
+	else
+		local eventName = self._eventNames[memberName]
+		if not eventName then
+			eventName = memberName .. REMOTE_EVENT_SUFFIX
+			self._eventNames[memberName] = eventName
+		end
+		local remoteEvent = findExistingClientRemote(self, memberName, eventName, self._clientEvents)
+		if remoteEvent then
+			remoteEvent:FireServer(...)
+			return Promise.resolved()
+		end
+	end
 
 	local fireMaid = Maid.new()
 	local args = table.pack(...)
@@ -613,12 +721,23 @@ function Remoting.PromiseInvokeServer(self: Remoting, memberName: string, ...): 
 	assert(type(memberName) == "string", "Bad memberName")
 
 	local invokeMaid = Maid.new()
-	local args = table.pack(...)
 
 	local promise
 	if self._useDummyObject then
-		promise = self:_promiseRemoteFunction(invokeMaid, self:_getDummyMemberName(memberName, "OnServerInvoke"))
-			:Then(function(remoteFunction)
+		local dummyKey = self:_getDummyMemberName(memberName, "OnServerInvoke")
+		local existing =
+			findExistingClientRemote(self, dummyKey, dummyKey .. REMOTE_FUNCTION_SUFFIX, self._clientFunctions)
+		if existing then
+			promise = invokeMaid:GivePromise(
+				RemoteFunctionUtils.promiseInvokeBindableFunction(
+					existing,
+					Players.LocalPlayer or PlayerMock.getMockedLocalPlayer(),
+					...
+				)
+			)
+		else
+			local args = table.pack(...)
+			promise = self:_promiseRemoteFunction(invokeMaid, dummyKey):Then(function(remoteFunction)
 				return invokeMaid:GivePromise(
 					RemoteFunctionUtils.promiseInvokeBindableFunction(
 						remoteFunction,
@@ -627,12 +746,24 @@ function Remoting.PromiseInvokeServer(self: Remoting, memberName: string, ...): 
 					)
 				)
 			end)
+		end
 	else
-		promise = self:_promiseRemoteFunction(invokeMaid, memberName):Then(function(remoteFunction)
-			return invokeMaid:GivePromise(
-				RemoteFunctionUtils.promiseInvokeServer(remoteFunction, table.unpack(args, 1, args.n))
-			)
-		end)
+		local funcName = self._functionNames[memberName]
+		if not funcName then
+			funcName = memberName .. REMOTE_FUNCTION_SUFFIX
+			self._functionNames[memberName] = funcName
+		end
+		local existing = findExistingClientRemote(self, memberName, funcName, self._clientFunctions)
+		if existing then
+			promise = invokeMaid:GivePromise(RemoteFunctionUtils.promiseInvokeServer(existing, ...))
+		else
+			local args = table.pack(...)
+			promise = self:_promiseRemoteFunction(invokeMaid, memberName):Then(function(remoteFunction)
+				return invokeMaid:GivePromise(
+					RemoteFunctionUtils.promiseInvokeServer(remoteFunction, table.unpack(args, 1, args.n))
+				)
+			end)
+		end
 	end
 
 	-- Finally() runs synchronously if the remote already exists,
@@ -704,7 +835,6 @@ function Remoting._ensureContainer(self: Remoting): Folder
 	created.Archivable = false
 	created.Parent = self._instance
 
-	self._maid:GiveTask(created)
 	self._container = created
 
 	return created
@@ -775,12 +905,19 @@ function Remoting._observeFolderBrio(self: Remoting): Observable.Observable<Brio
 end
 
 function Remoting._getOrCreateRemoteFunction(self: Remoting, memberName: string): RemoteFunction | BindableFunction
+	local cached = self._functionObjects[memberName]
+	if cached then
+		return cached
+	end
+
 	assert(type(memberName) == "string", "Bad memberName")
 
 	local remoteFunctionName = self:_getMemberName(memberName, REMOTE_FUNCTION_SUFFIX)
 
-	if self._remoteObjects[remoteFunctionName] then
-		return self._remoteObjects[remoteFunctionName] :: any
+	local existing = self._remoteObjects[remoteFunctionName]
+	if existing then
+		self._functionObjects[memberName] = existing :: any
+		return existing :: any
 	end
 
 	local container = self:_ensureContainer()
@@ -797,18 +934,26 @@ function Remoting._getOrCreateRemoteFunction(self: Remoting, memberName: string)
 	remoteFunction.Parent = container
 
 	self._remoteObjects[remoteFunctionName] = remoteFunction :: any
+	self._functionObjects[memberName] = remoteFunction :: any
 	self._maid[remoteFunction] = remoteFunction
 
 	return remoteFunction :: any
 end
 
 function Remoting._getOrCreateRemoteEvent(self: Remoting, memberName: string): RemoteEvent | BindableEvent
+	local cached = self._eventObjects[memberName]
+	if cached then
+		return cached
+	end
+
 	assert(type(memberName) == "string", "Bad memberName")
 
 	local remoteEventName = self:_getMemberName(memberName, REMOTE_EVENT_SUFFIX)
 
-	if self._remoteObjects[remoteEventName] then
-		return self._remoteObjects[remoteEventName] :: any
+	local existing = self._remoteObjects[remoteEventName]
+	if existing then
+		self._eventObjects[memberName] = existing :: any
+		return existing :: any
 	end
 
 	local container = self:_ensureContainer()
@@ -826,6 +971,7 @@ function Remoting._getOrCreateRemoteEvent(self: Remoting, memberName: string): R
 
 	self._maid[remoteEvent] = remoteEvent
 	self._remoteObjects[remoteEventName] = remoteEvent :: any
+	self._eventObjects[memberName] = remoteEvent :: any
 
 	return remoteEvent :: any
 end
@@ -849,6 +995,10 @@ end
 ]=]
 function Remoting.Destroy(self: Remoting)
 	self._maid:DoCleaning()
+	self._clientContainer = false
+	table.clear(self._clientEvents)
+	table.clear(self._clientFunctions)
+	table.clear(self._members)
 	setmetatable(self :: any, nil)
 end
 

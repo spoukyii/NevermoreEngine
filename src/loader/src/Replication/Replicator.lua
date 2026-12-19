@@ -29,30 +29,674 @@ local loader = script.Parent.Parent
 
 local LoaderScheduler = require(loader.Timing.LoaderScheduler)
 local LoaderValueObject = require(loader.Helpers.LoaderValueObject)
-local Maid = require(loader.Maid)
 local ReplicationType = require(loader.Replication.ReplicationType)
 local ReplicationTypeUtils = require(loader.Replication.ReplicationTypeUtils)
 local ReplicatorReferences = require(loader.Replication.ReplicatorReferences)
+
+local CLIENT = ReplicationType.CLIENT
+local SERVER = ReplicationType.SERVER
+local SHARED = ReplicationType.SHARED
+local getFolderReplicationType = ReplicationTypeUtils.getFolderReplicationType
+
+local KIND_ROOT = 0
+local KIND_MODULE = 1
+local KIND_FOLDER = 2
+local KIND_OBJECT_VALUE = 3
+local KIND_OTHER = 4
 
 local Replicator = {}
 Replicator.ClassName = "Replicator"
 Replicator.__index = Replicator
 
+type Node = {
+	replicator: Replicator,
+	parent: Node?,
+	instance: Instance,
+	kind: number,
+	replicationType: ReplicationType.ReplicationType,
+	target: Instance?,
+	copy: Instance?,
+	descendantCount: number,
+	hasSelfCount: boolean,
+	inServerMode: boolean,
+	rendered: boolean,
+	alive: boolean,
+	renderGen: number,
+	children: { [Instance]: Node }?,
+	archivableConn: RBXScriptConnection?,
+	childAddedConn: RBXScriptConnection?,
+	childRemovedConn: RBXScriptConnection?,
+	nameConn: RBXScriptConnection?,
+	changedConn: RBXScriptConnection?,
+	attrConn: RBXScriptConnection?,
+	valueConn: RBXScriptConnection?,
+	refUnsub: (() -> ())?,
+}
+
 export type Replicator = typeof(setmetatable(
 	{} :: {
-		_maid: Maid.Maid,
 		_replicationStarted: boolean,
 		_references: ReplicatorReferences.ReplicatorReferences,
 		_scheduler: LoaderScheduler.LoaderScheduler,
-		_target: LoaderValueObject.LoaderValueObject<Instance?>,
-		_replicatedDescendantCount: LoaderValueObject.LoaderValueObject<number>,
-		_hasReplicatedDescendants: LoaderValueObject.LoaderValueObject<boolean>,
+		_rootNode: Node,
+		_replicatedDescendantCount: LoaderValueObject.LoaderValueObject<number>?,
+		_hasReplicatedDescendants: LoaderValueObject.LoaderValueObject<boolean>?,
 		-- Held as a plain string the same way the old StringValue was -- read sites
 		-- narrow it back to a ReplicationType.
-		_replicationType: LoaderValueObject.LoaderValueObject<string>,
+		_replicationType: LoaderValueObject.LoaderValueObject<string>?,
+		_replicationTypeConn: any?,
 	},
 	{} :: typeof({ __index = Replicator })
 ))
+
+local startNodeRenderAsync: (node: Node) -> ()
+local setNodeReplicationType: (node: Node, newType: ReplicationType.ReplicationType) -> ()
+local replicateChildrenAsync: (node: Node, gen: number) -> ()
+
+local function syncTags(child: Instance, copy: Instance)
+	local ourTagSet: { [string]: true } = {}
+	for _, tag in copy:GetTags() do
+		ourTagSet[tag] = true
+	end
+
+	for _, tag in child:GetTags() do
+		if not ourTagSet[tag] then
+			copy:AddTag(tag)
+		end
+
+		ourTagSet[tag] = nil
+	end
+
+	for tag in ourTagSet do
+		copy:RemoveTag(tag)
+	end
+end
+
+local function setNodeTarget(node: Node, target: Instance?)
+	if node.target == target then
+		return
+	end
+
+	node.target = target
+	local children = node.children
+	if children then
+		for _, childNode in children do
+			local copy = childNode.copy
+			if copy then
+				copy.Parent = target
+			end
+		end
+	end
+end
+
+local function destroyNodeCopy(node: Node, keepFolderNameConn: boolean)
+	if not keepFolderNameConn or node.kind ~= KIND_FOLDER then
+		local nameConn = node.nameConn
+		if nameConn then
+			node.nameConn = nil
+			nameConn:Disconnect()
+		end
+	end
+
+	local changedConn = node.changedConn
+	if changedConn then
+		node.changedConn = nil
+		changedConn:Disconnect()
+	end
+
+	local attrConn = node.attrConn
+	if attrConn then
+		node.attrConn = nil
+		attrConn:Disconnect()
+	end
+
+	local valueConn = node.valueConn
+	if valueConn then
+		node.valueConn = nil
+		valueConn:Disconnect()
+	end
+
+	local refUnsub = node.refUnsub
+	if refUnsub then
+		node.refUnsub = nil
+		refUnsub()
+	end
+
+	local copy = node.copy
+	if copy then
+		node.copy = nil
+		if node.target == copy then
+			setNodeTarget(node, nil)
+		end
+		node.replicator._references:UnsetReference(node.instance, copy)
+		copy:Destroy()
+	end
+end
+
+local function ensureServerCopy(node: Node)
+	if node.copy then
+		return
+	end
+
+	local child = node.instance
+	-- Always a folder to prevent information from leaking...
+	local copy = Instance.new("Folder")
+	node.copy = copy
+
+	local childName = child.Name
+	if childName ~= "Folder" then
+		copy.Name = childName
+	end
+
+	if node.kind ~= KIND_FOLDER then
+		node.nameConn = child:GetPropertyChangedSignal("Name"):Connect(function()
+			local currentCopy = node.copy
+			if currentCopy then
+				currentCopy.Name = child.Name
+			end
+		end)
+	end
+
+	local parent = node.parent
+	local parentTarget = if parent then parent.target else nil
+	if parentTarget ~= nil then
+		copy.Parent = parentTarget
+	end
+
+	node.replicator._references:SetReference(child, copy)
+	setNodeTarget(node, copy)
+end
+
+local function addDescendantCount(startNode: Node?, delta: number)
+	if delta == 0 then
+		return
+	end
+
+	local current = startNode
+	while current do
+		if not current.alive then
+			return
+		end
+
+		local prevCount = current.descendantCount
+		local nextCount = prevCount + delta
+		current.descendantCount = nextCount
+
+		if current.inServerMode then
+			if prevCount <= 0 and nextCount > 0 then
+				ensureServerCopy(current)
+			elseif prevCount > 0 and nextCount <= 0 then
+				destroyNodeCopy(current, true)
+			end
+		elseif current.kind == KIND_ROOT then
+			local replicator = current.replicator
+			local countValue = replicator._replicatedDescendantCount
+			if countValue then
+				countValue.Value = nextCount
+			end
+			if current.alive then
+				local hasValue = replicator._hasReplicatedDescendants
+				if hasValue then
+					local hasNow = nextCount > 0
+					if (prevCount > 0) ~= hasNow then
+						hasValue.Value = hasNow
+					end
+				end
+			end
+		end
+
+		current = current.parent
+	end
+end
+
+local function populateStandardCopy(node: Node, child: Instance, copy: Instance)
+	for key, value in child:GetAttributes() do
+		copy:SetAttribute(key, value)
+	end
+
+	for _, tag in child:GetTags() do
+		copy:AddTag(tag)
+	end
+
+	local childName = child.Name
+	if copy.Name ~= childName then
+		copy.Name = childName
+	end
+
+	local parent = node.parent
+	local parentTarget = if parent then parent.target else nil
+	if parentTarget ~= nil then
+		copy.Parent = parentTarget
+	end
+
+	node.replicator._references:SetReference(child, copy)
+	setNodeTarget(node, copy)
+end
+
+local function attachClientListeners(node: Node, child: Instance, watchSource: boolean)
+	if node.kind ~= KIND_FOLDER then
+		node.nameConn = child:GetPropertyChangedSignal("Name"):Connect(function()
+			local currentCopy = node.copy
+			if currentCopy then
+				currentCopy.Name = child.Name
+			end
+		end)
+	end
+
+	node.attrConn = child.AttributeChanged:Connect(function(attribute)
+		local currentCopy = node.copy
+		if currentCopy then
+			currentCopy:SetAttribute(attribute, child:GetAttribute(attribute))
+		end
+	end)
+
+	if watchSource then
+		node.changedConn = child.Changed:Connect(function(property)
+			if property == "Source" then
+				local gen = node.renderGen
+				local oldCopy = node.copy
+				if oldCopy then
+					node.copy = nil
+					if node.target == oldCopy then
+						setNodeTarget(node, nil)
+					end
+					node.replicator._references:UnsetReference(child, oldCopy)
+					oldCopy:Destroy()
+				end
+				if not node.alive or not node.rendered or node.renderGen ~= gen or node.inServerMode then
+					return
+				end
+				-- selene: allow(incorrect_standard_library_use)
+				local newCopy = Instance.fromExisting(child)
+				node.copy = newCopy
+				populateStandardCopy(node, child, newCopy)
+			elseif property == "Tags" then
+				local currentCopy = node.copy
+				if currentCopy then
+					syncTags(child, currentCopy)
+				end
+			end
+		end)
+	else
+		node.changedConn = child.Changed:Connect(function(property)
+			if property == "Tags" then
+				local currentCopy = node.copy
+				if currentCopy then
+					syncTags(child, currentCopy)
+				end
+			end
+		end)
+	end
+end
+
+local function updateObjectValue(node: Node, child: Instance)
+	local prevUnsub = node.refUnsub
+	if prevUnsub then
+		node.refUnsub = nil
+		prevUnsub()
+	end
+
+	local copy = node.copy
+	if not copy then
+		return
+	end
+
+	local childValue: Instance? = (child :: any).Value
+	if childValue then
+		local gen = node.renderGen
+		node.refUnsub = node.replicator._references:ObserveReferenceChanged(childValue, function(newValue)
+			local currentCopy = node.copy
+			if currentCopy == copy and node.renderGen == gen then
+				if newValue then
+					(currentCopy :: any).Value = newValue
+				else
+					-- Fall back to original value (pointing outside of tree)
+					(currentCopy :: any).Value = childValue
+				end
+			end
+		end)
+	else
+		(copy :: any).Value = nil
+	end
+end
+
+local function setupNodeMode(node: Node)
+	local replicationType = node.replicationType
+	if replicationType == SERVER then
+		node.inServerMode = true
+		if node.descendantCount > 0 then
+			ensureServerCopy(node)
+		end
+	elseif replicationType == SHARED or replicationType == CLIENT then
+		local child = node.instance
+		local kind = node.kind
+		if kind == KIND_MODULE then
+			-- Track count before cloning so Source changes never flicker descendant counts.
+			node.hasSelfCount = true
+			local gen = node.renderGen
+			addDescendantCount(node.parent, 1)
+			if
+				not node.alive
+				or not node.rendered
+				or node.renderGen ~= gen
+				or node.replicationType ~= replicationType
+			then
+				return
+			end
+
+			-- selene: allow(incorrect_standard_library_use)
+			local copy = Instance.fromExisting(child)
+			node.copy = copy
+			attachClientListeners(node, child, true)
+			populateStandardCopy(node, child, copy)
+		elseif kind == KIND_FOLDER then
+			local copy = Instance.new("Folder")
+			node.copy = copy
+			attachClientListeners(node, child, false)
+			populateStandardCopy(node, child, copy)
+		elseif kind == KIND_OBJECT_VALUE then
+			local copy = Instance.new("ObjectValue")
+			node.copy = copy
+			node.valueConn = child:GetPropertyChangedSignal("Value"):Connect(function()
+				updateObjectValue(node, child)
+			end)
+			updateObjectValue(node, child)
+			attachClientListeners(node, child, false)
+			populateStandardCopy(node, child, copy)
+		else
+			-- selene: allow(incorrect_standard_library_use)
+			local copy = Instance.fromExisting(child)
+			node.copy = copy
+
+			-- TODO: Maybe do better
+			node.hasSelfCount = true
+			local gen = node.renderGen
+			addDescendantCount(node.parent, 1)
+			if
+				not node.alive
+				or not node.rendered
+				or node.renderGen ~= gen
+				or node.replicationType ~= replicationType
+			then
+				return
+			end
+
+			attachClientListeners(node, child, false)
+			populateStandardCopy(node, child, copy)
+		end
+	else
+		error("[Replicator] - Unknown replicationType")
+	end
+end
+
+local function teardownNodeMode(node: Node, propagateCount: boolean)
+	node.inServerMode = false
+	if node.hasSelfCount then
+		node.hasSelfCount = false
+		if propagateCount then
+			addDescendantCount(node.parent, -1)
+		end
+	end
+	destroyNodeCopy(node, true)
+end
+
+local function clearNodeRender(node: Node, propagateCount: boolean)
+	if not node.rendered then
+		return
+	end
+
+	node.rendered = false
+	node.renderGen += 1
+	node.inServerMode = false
+
+	local childAddedConn = node.childAddedConn
+	if childAddedConn then
+		node.childAddedConn = nil
+		childAddedConn:Disconnect()
+	end
+
+	local childRemovedConn = node.childRemovedConn
+	if childRemovedConn then
+		node.childRemovedConn = nil
+		childRemovedConn:Disconnect()
+	end
+
+	local totalSub = node.descendantCount
+	if node.hasSelfCount then
+		node.hasSelfCount = false
+		totalSub += 1
+	end
+	node.descendantCount = 0
+
+	local children = node.children
+	if children then
+		node.children = nil
+		for _, childNode in children do
+			childNode.alive = false
+			local archConn = childNode.archivableConn
+			if archConn then
+				childNode.archivableConn = nil
+				archConn:Disconnect()
+			end
+			clearNodeRender(childNode, false)
+		end
+	end
+
+	destroyNodeCopy(node, false)
+
+	if propagateCount and totalSub ~= 0 then
+		addDescendantCount(node.parent, -totalSub)
+	end
+end
+
+local function destroyChildNode(childNode: Node, propagateCount: boolean)
+	childNode.alive = false
+	local archConn = childNode.archivableConn
+	if archConn then
+		childNode.archivableConn = nil
+		archConn:Disconnect()
+	end
+	clearNodeRender(childNode, propagateCount)
+end
+
+setNodeReplicationType = function(node: Node, newType: ReplicationType.ReplicationType)
+	if node.replicationType == newType then
+		return
+	end
+
+	node.replicationType = newType
+
+	if node.kind ~= KIND_ROOT then
+		teardownNodeMode(node, true)
+	end
+
+	local gen = node.renderGen
+	local children = node.children
+	if children then
+		for _, childNode in children do
+			if childNode.alive and childNode.rendered then
+				local childType = if childNode.kind == KIND_FOLDER
+					then getFolderReplicationType(childNode.instance.Name, newType)
+					else newType
+				setNodeReplicationType(childNode, childType)
+			end
+		end
+	end
+
+	if
+		node.kind ~= KIND_ROOT
+		and node.alive
+		and node.rendered
+		and node.renderGen == gen
+		and node.replicationType == newType
+	then
+		setupNodeMode(node)
+	end
+end
+
+local function handleChildAddedAsync(parent: Node, child: Instance)
+	if not parent.alive or not parent.rendered then
+		return
+	end
+
+	local children = parent.children
+	if not children then
+		children = {}
+		parent.children = children
+	else
+		local existing = children[child]
+		if existing then
+			children[child] = nil
+			destroyChildNode(existing, true)
+			if not parent.alive or not parent.rendered or parent.children ~= children then
+				return
+			end
+		end
+	end
+
+	local className = child.ClassName
+	local kind = KIND_OTHER
+	if className == "ModuleScript" then
+		kind = KIND_MODULE
+	elseif className == "Folder" then
+		kind = KIND_FOLDER
+	elseif className == "ObjectValue" then
+		kind = KIND_OBJECT_VALUE
+	end
+
+	local node: Node = {
+		replicator = parent.replicator,
+		parent = parent,
+		instance = child,
+		kind = kind,
+		replicationType = parent.replicationType,
+		target = nil,
+		copy = nil,
+		descendantCount = 0,
+		hasSelfCount = false,
+		inServerMode = false,
+		rendered = false,
+		alive = true,
+		renderGen = 0,
+		children = nil,
+		archivableConn = nil,
+		childAddedConn = nil,
+		childRemovedConn = nil,
+		nameConn = nil,
+		changedConn = nil,
+		attrConn = nil,
+		valueConn = nil,
+		refUnsub = nil,
+	}
+	children[child] = node
+
+	node.archivableConn = child:GetPropertyChangedSignal("Archivable"):Connect(function()
+		if not node.alive then
+			return
+		end
+
+		if child.Archivable then
+			if not node.rendered then
+				startNodeRenderAsync(node)
+			end
+		else
+			clearNodeRender(node, true)
+		end
+	end)
+
+	if child.Archivable then
+		startNodeRenderAsync(node)
+	end
+end
+
+startNodeRenderAsync = function(node: Node)
+	local parent = node.parent
+	if not parent or not node.alive or node.rendered then
+		return
+	end
+
+	local child = node.instance
+	node.rendered = true
+	node.renderGen += 1
+	local gen = node.renderGen
+
+	if node.kind == KIND_FOLDER then
+		node.replicationType = getFolderReplicationType(child.Name, parent.replicationType)
+		node.nameConn = child:GetPropertyChangedSignal("Name"):Connect(function()
+			if not node.alive or node.renderGen ~= gen then
+				return
+			end
+
+			local newName = child.Name
+			local newType = getFolderReplicationType(newName, parent.replicationType)
+			if newType ~= node.replicationType then
+				setNodeReplicationType(node, newType)
+			else
+				local currentCopy = node.copy
+				if currentCopy then
+					currentCopy.Name = newName
+				end
+			end
+		end)
+	else
+		node.replicationType = parent.replicationType
+	end
+
+	setupNodeMode(node)
+	if not node.alive or not node.rendered or node.renderGen ~= gen then
+		return
+	end
+
+	replicateChildrenAsync(node, gen)
+end
+
+replicateChildrenAsync = function(node: Node, gen: number)
+	local scheduler = node.replicator._scheduler
+	scheduler:YieldIfNeededAsync()
+
+	-- We may have been superseded or destroyed while we were yielded
+	if not node.alive or not node.rendered or node.renderGen ~= gen then
+		return
+	end
+
+	local inst = node.instance
+	node.childAddedConn = inst.ChildAdded:Connect(function(child)
+		if node.alive and node.rendered and node.renderGen == gen then
+			handleChildAddedAsync(node, child)
+		end
+	end)
+	node.childRemovedConn = inst.ChildRemoved:Connect(function(child)
+		local children = node.children
+		if not children then
+			return
+		end
+
+		local childNode = children[child]
+		if childNode then
+			children[child] = nil
+			destroyChildNode(childNode, true)
+		end
+	end)
+
+	local yieldsBefore = scheduler._totalYields
+	for _, child in inst:GetChildren() do
+		if not node.alive or not node.rendered or node.renderGen ~= gen then
+			return
+		end
+
+		if scheduler._totalYields ~= yieldsBefore then
+			if child.Parent ~= inst then
+				continue
+			end
+			local children = node.children
+			if children and children[child] then
+				continue
+			end
+		end
+
+		handleChildAddedAsync(node, child)
+	end
+end
 
 --[=[
 	Constructs a new Replicator which will do the syncing.
@@ -65,24 +709,44 @@ function Replicator.new(
 	references: ReplicatorReferences.ReplicatorReferences,
 	scheduler: LoaderScheduler.LoaderScheduler
 ): Replicator
-	local self = setmetatable({}, Replicator)
-
 	assert(ReplicatorReferences.isReplicatorReferences(references), "Bad references")
 	assert(LoaderScheduler.isLoaderScheduler(scheduler), "Bad scheduler")
 
-	self._maid = Maid.new()
-	self._references = references
-	self._scheduler = scheduler
-	self._replicationStarted = false
+	local self: Replicator = setmetatable({
+		_replicationStarted = false,
+		_references = references,
+		_scheduler = scheduler,
+		_rootNode = nil :: any,
+		_replicatedDescendantCount = nil :: LoaderValueObject.LoaderValueObject<number>?,
+		_hasReplicatedDescendants = nil :: LoaderValueObject.LoaderValueObject<boolean>?,
+		_replicationType = nil :: LoaderValueObject.LoaderValueObject<string>?,
+		_replicationTypeConn = nil :: any?,
+	}, Replicator)
 
-	self._target = self._maid:Add(LoaderValueObject.new(nil :: Instance?))
-	self._replicatedDescendantCount = self._maid:Add(LoaderValueObject.new(0))
-	self._hasReplicatedDescendants = self._maid:Add(LoaderValueObject.new(false))
-	self._replicationType = self._maid:Add(LoaderValueObject.new(ReplicationType.SHARED :: string))
-
-	self._maid:GiveTask(self._replicatedDescendantCount.Changed:Connect(function()
-		self._hasReplicatedDescendants.Value = self._replicatedDescendantCount.Value > 0
-	end))
+	self._rootNode = {
+		replicator = self,
+		parent = nil,
+		instance = nil :: any,
+		kind = KIND_ROOT,
+		replicationType = SHARED,
+		target = nil,
+		copy = nil,
+		descendantCount = 0,
+		hasSelfCount = false,
+		inServerMode = false,
+		rendered = true,
+		alive = true,
+		renderGen = 0,
+		children = nil,
+		archivableConn = nil,
+		childAddedConn = nil,
+		childRemovedConn = nil,
+		nameConn = nil,
+		changedConn = nil,
+		attrConn = nil,
+		valueConn = nil,
+		refUnsub = nil,
+	}
 
 	return self
 end
@@ -99,27 +763,9 @@ function Replicator.ReplicateFromAsync(self: Replicator, root: Instance)
 	end
 	self._replicationStarted = true
 
-	-- Yield before doing work if we need to
-	self._scheduler:YieldIfNeededAsync()
-
-	-- We may have been superseded or destroyed while we were yielded
-	if not self.Destroy then
-		return
-	end
-
-	self._maid:GiveTask(root.ChildAdded:Connect(function(child)
-		self:_handleChildAddedAsync(child)
-	end))
-	self._maid:GiveTask(root.ChildRemoved:Connect(function(child)
-		self:_handleChildRemoved(child)
-	end))
-	for _, child in root:GetChildren() do
-		self:_handleChildAddedAsync(child)
-
-		if not self.Destroy then
-			return
-		end
-	end
+	local rootNode = self._rootNode
+	rootNode.instance = root
+	replicateChildrenAsync(rootNode, rootNode.renderGen)
 end
 
 --[=[
@@ -137,7 +783,12 @@ end
 	@return LoaderValueObject<number>
 ]=]
 function Replicator.GetReplicatedDescendantCountValue(self: Replicator): LoaderValueObject.LoaderValueObject<number>
-	return self._replicatedDescendantCount
+	local valueObj = self._replicatedDescendantCount
+	if not valueObj then
+		valueObj = LoaderValueObject.new(self._rootNode.descendantCount)
+		self._replicatedDescendantCount = valueObj
+	end
+	return valueObj
 end
 
 --[=[
@@ -148,7 +799,11 @@ end
 function Replicator.SetReplicationType(self: Replicator, replicationType: ReplicationType.ReplicationType)
 	assert(ReplicationTypeUtils.isReplicationType(replicationType), "Bad replicationType")
 
-	self._replicationType.Value = replicationType
+	setNodeReplicationType(self._rootNode, replicationType)
+	local valueObj = self._replicationType
+	if valueObj and valueObj.Value ~= replicationType then
+		valueObj.Value = replicationType
+	end
 end
 
 --[=[
@@ -159,7 +814,7 @@ end
 function Replicator.SetTarget(self: Replicator, target: Instance?)
 	assert(typeof(target) == "Instance" or target == nil, "Bad target")
 
-	self._target.Value = target
+	setNodeTarget(self._rootNode, target)
 end
 
 --[=[
@@ -168,7 +823,7 @@ end
 	@return Instance?
 ]=]
 function Replicator.GetTarget(self: Replicator): Instance?
-	return self._target.Value
+	return self._rootNode.target
 end
 
 --[=[
@@ -178,463 +833,27 @@ end
 	@return LoaderValueObject<boolean>
 ]=]
 function Replicator.GetHasReplicatedChildrenValue(self: Replicator): LoaderValueObject.LoaderValueObject<boolean>
-	return self._hasReplicatedDescendants
+	local valueObj = self._hasReplicatedDescendants
+	if not valueObj then
+		valueObj = LoaderValueObject.new(self._rootNode.descendantCount > 0)
+		self._hasReplicatedDescendants = valueObj
+	end
+	return valueObj
 end
 
 function Replicator.GetReplicationTypeValue(self: Replicator): LoaderValueObject.LoaderValueObject<string>
-	return self._replicationType
-end
-
-function Replicator._handleChildRemoved(self: Replicator, child: Instance)
-	self._maid[child] = nil
-end
-
-function Replicator._handleChildAddedAsync(self: Replicator, child: Instance)
-	assert(typeof(child) == "Instance", "Bad child")
-
-	local maid = Maid.new()
-	self._maid[child] = maid
-
-	maid:GiveTask(child:GetPropertyChangedSignal("Archivable"):Connect(function()
-		self:_updateChildRenderAsync(maid, child)
-	end))
-
-	self:_updateChildRenderAsync(maid, child)
-end
-
-function Replicator._updateChildRenderAsync(self: Replicator, maid: Maid.Maid, child: Instance)
-	if not child.Archivable then
-		maid._current = nil
-		return
-	end
-
-	local renderMaid = Maid.new()
-	maid._current = renderMaid
-
-	self:_renderChildAsync(renderMaid, child)
-end
-
-function Replicator._renderChildAsync(self: Replicator, maid: Maid.Maid, child: Instance)
-	local replicator = Replicator.new(self._references, self._scheduler)
-	self:_setupReplicatorDescendantCount(maid, replicator)
-	maid:GiveTask(replicator)
-
-	if child:IsA("Folder") then
-		self:_setupReplicatorTypeFromFolderName(maid, replicator, child)
-	else
-		self:_setupReplicatorType(maid, replicator)
-	end
-
-	local replicationTypeValue = replicator:GetReplicationTypeValue()
-	maid._current =
-		self:_replicateBasedUponMode(replicator, replicationTypeValue.Value :: ReplicationType.ReplicationType, child)
-	maid:GiveTask(replicationTypeValue.Changed:Connect(function()
-		maid._current = nil
-		maid._current = self:_replicateBasedUponMode(
-			replicator,
-			replicationTypeValue.Value :: ReplicationType.ReplicationType,
-			child
-		)
-	end))
-
-	replicator:ReplicateFromAsync(child)
-end
-
-function Replicator._replicateBasedUponMode(
-	self: Replicator,
-	replicator: Replicator,
-	replicationType: ReplicationType.ReplicationType,
-	child: Instance
-)
-	assert(Replicator.isReplicator(replicator), "Bad replicator")
-	assert(ReplicationTypeUtils.isReplicationType(replicationType), "Bad replicationType")
-	assert(typeof(child) == "Instance", "Bad child")
-
-	if replicationType == ReplicationType.SERVER then
-		return self:_doReplicationServer(replicator, child)
-	elseif replicationType == ReplicationType.SHARED or replicationType == ReplicationType.CLIENT then
-		return self:_doReplicationClient(replicator, child)
-	else
-		error("[Replicator] - Unknown replicationType")
-	end
-end
-
-function Replicator._doReplicationServer(self: Replicator, replicator: Replicator, child: Instance)
-	local maid = Maid.new()
-
-	local hasReplicatedChildren = replicator:GetHasReplicatedChildrenValue()
-	maid:GiveTask(hasReplicatedChildren.Changed:Connect(function()
-		if hasReplicatedChildren.Value then
-			maid._current = nil
-			maid._current = self:_doServerClone(replicator, child)
-		else
-			maid._current = nil
-		end
-	end))
-
-	if hasReplicatedChildren.Value then
-		maid._current = self:_doServerClone(replicator, child)
-	end
-
-	return maid
-end
-
-function Replicator._doServerClone(self: Replicator, replicator: Replicator, child: Instance): Maid.Maid
-	-- Always a folder to prevent information from leaking...
-	local maid = Maid.new()
-	local copy = maid:Add(Instance.new("Folder"))
-
-	self:_setupNameReplication(maid, child, copy)
-	self:_setupParentReplication(maid, copy)
-	self:_setupReference(maid, child, copy)
-
-	-- Setup replication for this specific instance.
-	self:_setupReplicatorTarget(maid, replicator, copy)
-
-	return maid
-end
-
-function Replicator._doReplicationClient(self: Replicator, replicator: Replicator, child: Instance): Maid.Maid
-	local maid = Maid.new()
-
-	if child:IsA("ModuleScript") then
-		self:_setupReplicatedDescendantCountAdd(maid, 1)
-
-		maid._current = self:_doModuleScriptCloneClient(replicator, child)
-		maid:GiveTask(child.Changed:Connect(function(property)
-			if property == "Source" then
-				maid._current = nil
-				maid._current = self:_doModuleScriptCloneClient(replicator, child)
+	local valueObj = self._replicationType
+	if not valueObj then
+		local created = LoaderValueObject.new(self._rootNode.replicationType :: string)
+		self._replicationType = created
+		self._replicationTypeConn = created.Changed:Connect(function()
+			if self._rootNode.alive then
+				self:SetReplicationType(created.Value :: ReplicationType.ReplicationType)
 			end
-		end))
-	elseif child:IsA("Folder") then
-		local copy = maid:Add(Instance.new("Folder"))
-
-		self:_doStandardReplication(maid, replicator, child, copy)
-	elseif child:IsA("ObjectValue") then
-		local copy = maid:Add(Instance.new("ObjectValue"))
-
-		self:_setupObjectValueReplication(maid, child, copy)
-		self:_doStandardReplication(maid, replicator, child, copy)
-	else
-		-- selene: allow(incorrect_standard_library_use)
-		local copy = maid:Add(Instance.fromExisting(child))
-
-		-- TODO: Maybe do better
-		self:_setupReplicatedDescendantCountAdd(maid, 1)
-		self:_doStandardReplication(maid, replicator, child, copy)
+		end)
+		valueObj = created
 	end
-
-	return maid
-end
-
-function Replicator._doModuleScriptCloneClient(self: Replicator, replicator: Replicator, child: Instance): Maid.Maid
-	assert(Replicator.isReplicator(replicator), "Bad replicator")
-	assert(typeof(child) == "Instance", "Bad child")
-
-	local maid = Maid.new()
-
-	-- selene: allow(incorrect_standard_library_use)
-	local copy = maid:Add(Instance.fromExisting(child))
-
-	self:_doStandardReplication(maid, replicator, child, copy)
-
-	return maid
-end
-
-function Replicator._doStandardReplication(
-	self: Replicator,
-	maid: Maid.Maid,
-	replicator: Replicator,
-	child: Instance,
-	copy: Instance
-)
-	assert(Replicator.isReplicator(replicator), "Bad replicator")
-	assert(typeof(copy) == "Instance", "Bad copy")
-	assert(typeof(child) == "Instance", "Bad child")
-
-	self:_setupAttributeReplication(maid, child, copy)
-	self:_setupTagReplication(maid, child, copy)
-	self:_setupNameReplication(maid, child, copy)
-	self:_setupParentReplication(maid, copy)
-	self:_setupReference(maid, child, copy)
-
-	-- Setup replication for this specific instance.
-	self:_setupReplicatorTarget(maid, replicator, copy)
-end
-
-function Replicator._setupReplicatedDescendantCountAdd(self: Replicator, maid: Maid.Maid, amount: number)
-	assert(Maid.isMaid(maid), "Bad maid")
-	assert(type(amount) == "number", "Bad amount")
-
-	-- Do this replication count here so when the source changes we don't
-	-- have any flickering.
-	self._replicatedDescendantCount.Value += amount
-	maid:GiveTask(function()
-		if self._replicatedDescendantCount.Destroy then
-			self._replicatedDescendantCount.Value -= amount
-		end
-	end)
-end
-
---[[
-	Sets up the replicator target so children can be parented into the
-	instance.
-
-	Sets the target to the copy
-
-	@param maid Maid
-	@param replicator Replicator
-	@param copy Instance
-]]
-function Replicator._setupReplicatorTarget(_self: Replicator, maid: Maid.Maid, replicator: Replicator, copy: Instance)
-	assert(Maid.isMaid(maid), "Bad maid")
-	assert(Replicator.isReplicator(replicator), "Bad replicator")
-	assert(typeof(copy) == "Instance", "Bad copy")
-
-	replicator:SetTarget(copy)
-
-	maid:GiveTask(function()
-		if not replicator.Destroy then
-			return
-		end
-
-		if (replicator :: any):GetTarget() == copy then
-			replicator:SetTarget(nil)
-		end
-	end)
-end
-
---[[
-	Adds the children count of a child replicator to this replicators
-	count.
-
-	We use this to determine if we need to build the whole tree or not.
-
-	@param maid Maid
-	@param replicator Replicator
-]]
-function Replicator._setupReplicatorDescendantCount(self: Replicator, maid: Maid.Maid, replicator: Replicator)
-	assert(Maid.isMaid(maid), "Bad maid")
-	assert(Replicator.isReplicator(replicator), "Bad replicator")
-
-	local replicatedChildrenCount = replicator:GetReplicatedDescendantCountValue()
-	local lastValue = replicatedChildrenCount.Value
-	self._replicatedDescendantCount.Value += lastValue
-
-	maid:GiveTask(replicatedChildrenCount.Changed:Connect(function()
-		local value = replicatedChildrenCount.Value
-		local delta = value - lastValue
-		lastValue = value
-		self._replicatedDescendantCount.Value += delta
-	end))
-
-	maid:GiveTask(function()
-		local value = lastValue
-		lastValue = 0
-
-		if self._replicatedDescendantCount.Destroy then
-			self._replicatedDescendantCount.Value -= value
-		end
-	end)
-end
-
---[[
-	Sets up references from original to the copy. This allows
-
-	@param maid Maid
-	@param child Instance
-	@param copy Instance
-]]
-function Replicator._setupReference(self: Replicator, maid, child: Instance, copy: Instance)
-	assert(Maid.isMaid(maid), "Bad maid")
-	assert(typeof(child) == "Instance", "Bad child")
-	assert(typeof(copy) == "Instance", "Bad copy")
-
-	-- Setup references
-	self._references:SetReference(child, copy)
-	maid:GiveTask(function()
-		self._references:UnsetReference(child, copy)
-	end)
-end
-
---[[
-	Sets up replication type from the folder name. This sort of thing controls
-	replication hierarchy for instances we want to have.
-
-	@param maid Maid
-	@param replicator
-	@param child Instance
-]]
-function Replicator._setupReplicatorTypeFromFolderName(
-	self: Replicator,
-	maid: Maid.Maid,
-	replicator: Replicator,
-	child: Instance
-)
-	assert(Maid.isMaid(maid), "Bad maid")
-	assert(Replicator.isReplicator(replicator), "Bad replicator")
-	assert(typeof(child) == "Instance", "Bad child")
-
-	maid:GiveTask(self._replicationType.Changed:Connect(function()
-		replicator:SetReplicationType(self:_getFolderReplicationType(child.Name))
-	end))
-	maid:GiveTask(child:GetPropertyChangedSignal("Name"):Connect(function()
-		replicator:SetReplicationType(self:_getFolderReplicationType(child.Name))
-	end))
-	replicator:SetReplicationType(self:_getFolderReplicationType(child.Name))
-end
-
-function Replicator._setupReplicatorType(self: Replicator, maid, replicator)
-	assert(Maid.isMaid(maid), "Bad maid")
-	assert(Replicator.isReplicator(replicator), "Bad replicator")
-
-	replicator:SetReplicationType(self._replicationType.Value)
-	maid:GiveTask(self._replicationType.Changed:Connect(function()
-		replicator:SetReplicationType(self._replicationType.Value)
-	end))
-end
-
---[[
-	Sets up name replication explicitly.
-
-	@param maid Maid
-	@param child Instance
-	@param copy Instance
-]]
-function Replicator._setupNameReplication(_self: Replicator, maid: Maid.Maid, child: Instance, copy: Instance)
-	assert(Maid.isMaid(maid), "Bad maid")
-	assert(typeof(child) == "Instance", "Bad child")
-	assert(typeof(copy) == "Instance", "Bad copy")
-
-	copy.Name = child.Name
-	maid:GiveTask(child:GetPropertyChangedSignal("Name"):Connect(function()
-		copy.Name = child.Name
-	end))
-end
-
---[[
-	Sets up the parent replication.
-
-	@param maid Maid
-	@param copy Instance
-]]
-function Replicator._setupParentReplication(self: Replicator, maid: Maid.Maid, copy: Instance)
-	assert(Maid.isMaid(maid), "Bad maid")
-	assert(typeof(copy) == "Instance", "Bad copy")
-
-	maid:GiveTask(self._target.Changed:Connect(function()
-		copy.Parent = self._target.Value
-	end))
-	copy.Parent = self._target.Value
-end
-
---[[
-	Sets up tag replication explicitly.
-
-	@param maid Maid
-	@param child Instance
-	@param copy Instance
-]]
-function Replicator._setupTagReplication(_self: Replicator, maid: Maid.Maid, child: Instance, copy: Instance)
-	assert(Maid.isMaid(maid), "Bad maid")
-	assert(typeof(child) == "Instance", "Bad child")
-	assert(typeof(copy) == "Instance", "Bad copy")
-
-	for _, tag in child:GetTags() do
-		copy:AddTag(tag)
-	end
-
-	maid:GiveTask(child.Changed:Connect(function(property)
-		if property == "Tags" then
-			local ourTagSet: { [string]: true } = {}
-			for _, tag in copy:GetTags() do
-				ourTagSet[tag] = true
-			end
-
-			for _, tag in child:GetTags() do
-				if not ourTagSet[tag] then
-					copy:AddTag(tag)
-				end
-
-				ourTagSet[tag] = nil
-			end
-
-			for tag, _ in ourTagSet do
-				copy:RemoveTag(tag)
-			end
-		end
-	end))
-end
-
---[[
-	Sets up the object value replication to point towards new values.
-
-	@param maid Maid
-	@param child Instance
-	@param copy Instance
-]]
-function Replicator._setupObjectValueReplication(self: Replicator, maid: Maid.Maid, child: ObjectValue, copy: Instance)
-	assert(Maid.isMaid(maid), "Bad maid")
-	assert(typeof(child) == "Instance", "Bad child")
-	assert(typeof(copy) == "Instance", "Bad copy")
-
-	local symbol = newproxy(true)
-
-	maid:GiveTask(child:GetPropertyChangedSignal("Value"):Connect(function()
-		maid[symbol] = self:_doObjectValueReplication(child, copy)
-	end))
-	maid[symbol] = self:_doObjectValueReplication(child, copy)
-end
-
-function Replicator._doObjectValueReplication(self: Replicator, child: ValueBase, copy: Instance): Maid.Maid?
-	assert(typeof(child) == "Instance", "Bad child")
-	assert(typeof(copy) == "Instance", "Bad copy")
-
-	local childValue: Instance? = (child :: any).Value
-	if childValue then
-		local maid = Maid.new()
-
-		maid:GiveTask(self._references:ObserveReferenceChanged(childValue, function(newValue)
-			if newValue then
-				(copy :: any).Value = newValue
-			else
-				-- Fall back to original value (pointing outside of tree)
-				(copy :: any).Value = childValue
-			end
-		end))
-
-		return maid
-	else
-		(copy :: any).Value = nil
-
-		return nil
-	end
-end
-
---[[
-	Computes folder replication type based upon the folder name
-	and inherited folder replication type.
-
-	@param childName string
-]]
-function Replicator._getFolderReplicationType(self: Replicator, childName: string): ReplicationType.ReplicationType
-	assert(type(childName) == "string", "Bad childName")
-
-	local replicationType: ReplicationType.ReplicationType =
-		self._replicationType.Value :: ReplicationType.ReplicationType
-
-	return ReplicationTypeUtils.getFolderReplicationType(childName, replicationType)
-end
-
-function Replicator._setupAttributeReplication(_self: Replicator, maid: Maid.Maid, child: Instance, copy: Instance)
-	for key, value in child:GetAttributes() do
-		copy:SetAttribute(key, value)
-	end
-
-	maid:GiveTask(child.AttributeChanged:Connect(function(attribute)
-		copy:SetAttribute(attribute, child:GetAttribute(attribute))
-	end))
+	return valueObj
 end
 
 --[=[
@@ -642,7 +861,34 @@ end
 	created instances.
 ]=]
 function Replicator.Destroy(self: Replicator)
-	self._maid:DoCleaning()
+	local rootNode = self._rootNode
+	rootNode.alive = false
+	clearNodeRender(rootNode, false)
+
+	local replConn = self._replicationTypeConn
+	if replConn then
+		self._replicationTypeConn = nil
+		replConn:Disconnect()
+	end
+
+	local countValue = self._replicatedDescendantCount
+	if countValue then
+		self._replicatedDescendantCount = nil
+		countValue:Destroy()
+	end
+
+	local hasValue = self._hasReplicatedDescendants
+	if hasValue then
+		self._hasReplicatedDescendants = nil
+		hasValue:Destroy()
+	end
+
+	local replValue = self._replicationType
+	if replValue then
+		self._replicationType = nil
+		replValue:Destroy()
+	end
+
 	setmetatable(self :: any, nil)
 end
 

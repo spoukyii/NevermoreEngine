@@ -127,8 +127,17 @@ end
 	@return any
 ]=]
 function ServiceBag.GetService<T>(self: ServiceBag, serviceType: T): T
+	local service = self._services[serviceType]
+	if service and self._initializedServiceTypeSet[serviceType] then
+		return service
+	end
+
 	if typeof(serviceType) == "Instance" then
 		serviceType = (require :: any)(serviceType)
+		service = self._services[serviceType]
+		if service and self._initializedServiceTypeSet[serviceType] then
+			return service
+		end
 	end
 
 	if type(serviceType) ~= "table" then
@@ -141,7 +150,6 @@ function ServiceBag.GetService<T>(self: ServiceBag, serviceType: T): T
 		)
 	end
 
-	local service = self._services[serviceType]
 	if service then
 		self:_ensureInitialization(serviceType)
 		return self._services[serviceType]
@@ -163,15 +171,11 @@ end
 	@return boolean
 ]=]
 function ServiceBag.HasService<T>(self: ServiceBag, serviceType: T): boolean
-	if typeof(serviceType) == "Instance" then
+	if type(serviceType) ~= "table" and typeof(serviceType) == "Instance" then
 		serviceType = (require :: any)(serviceType)
 	end
 
-	if self._services[serviceType] then
-		return true
-	else
-		return false
-	end
+	return self._services[serviceType] ~= nil
 end
 
 --[=[
@@ -202,12 +206,13 @@ function ServiceBag.Start(self: ServiceBag)
 
 	self._initRunAllowed = false
 
-	while next(self._serviceTypesToStartSet) do
-		local serviceType = table.remove(self._serviceTypesToStartSet)
+	local toStart = self._serviceTypesToStartSet :: any
+	while #toStart > 0 do
+		local serviceType = table.remove(toStart)
 		local service = assert(self._services[serviceType], "No service")
-		local serviceName = self:_getServiceName(serviceType)
 
 		if service.Start then
+			local serviceName = self:_getServiceName(serviceType)
 			local current
 			task.spawn(function()
 				local stopClock = self._serviceStartLogger:StartInitClock(serviceName)
@@ -231,9 +236,13 @@ end
 
 function ServiceBag._getServiceName(_self: ServiceBag, serviceType): string
 	local serviceName
-	pcall(function()
+	if type(serviceType) == "table" and getmetatable(serviceType) == nil then
 		serviceName = serviceType.ServiceName
-	end)
+	else
+		pcall(function()
+			serviceName = serviceType.ServiceName
+		end)
+	end
 	if type(serviceName) == "string" then
 		return serviceName
 	end
@@ -326,9 +335,9 @@ function ServiceBag._initService(self: ServiceBag, serviceType)
 	assert(self._serviceTypesToStartSet, "ServiceBag cannot start")
 
 	local service = assert(self._services[serviceType], "No service")
-	local serviceName = self:_getServiceName(serviceType)
 
 	if service.Init then
+		local serviceName = self:_getServiceName(serviceType)
 		local current
 		task.spawn(function()
 			debug.setmemorycategory(serviceName)

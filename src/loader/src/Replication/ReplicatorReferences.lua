@@ -11,10 +11,22 @@ ReplicatorReferences.__index = ReplicatorReferences
 
 export type ListenerCallback = (Instance?) -> ()
 
+type ListenerNode = {
+	callback: ListenerCallback,
+	prev: ListenerNode?,
+	next: ListenerNode?,
+	active: boolean,
+}
+
+type ListenerList = {
+	head: ListenerNode?,
+	tail: ListenerNode?,
+}
+
 export type ReplicatorReferences = typeof(setmetatable(
 	{} :: {
 		_lookup: { [Instance]: Instance },
-		_listeners: { [Instance]: { ListenerCallback } },
+		_listeners: { [Instance]: ListenerList },
 	},
 	{} :: typeof({ __index = ReplicatorReferences })
 ))
@@ -44,7 +56,10 @@ function ReplicatorReferences.SetReference(self: ReplicatorReferences, orig: Ins
 
 	if self._lookup[orig] ~= replicated then
 		self._lookup[orig] = replicated
-		self:_fireSubs(orig, replicated)
+		local list = self._listeners[orig]
+		if list then
+			self:_fireSubs(list, replicated)
+		end
 	end
 end
 
@@ -54,7 +69,10 @@ function ReplicatorReferences.UnsetReference(self: ReplicatorReferences, orig: I
 
 	if self._lookup[orig] == replicated then
 		self._lookup[orig] = nil
-		self:_fireSubs(orig, nil)
+		local list = self._listeners[orig]
+		if list then
+			self:_fireSubs(list, nil)
+		end
 	end
 end
 
@@ -62,16 +80,14 @@ function ReplicatorReferences.GetReference(self: ReplicatorReferences, orig: Ins
 	return self._lookup[orig]
 end
 
-function ReplicatorReferences._fireSubs(self: ReplicatorReferences, orig: Instance, newValue: Instance?)
-	assert(typeof(orig) == "Instance", "Bad orig")
-
-	local listeners = self._listeners[orig]
-	if not listeners then
-		return
-	end
-
-	for _, callback in listeners do
-		task.spawn(callback, newValue)
+function ReplicatorReferences._fireSubs(_self: ReplicatorReferences, list: ListenerList, newValue: Instance?)
+	local node = list.head
+	while node do
+		local nextNode = node.next
+		if node.active then
+			task.spawn(node.callback, newValue)
+		end
+		node = if node.active then node.next else nextNode
 	end
 end
 
@@ -91,29 +107,53 @@ function ReplicatorReferences.ObserveReferenceChanged(
 	assert(typeof(orig) == "Instance", "Bad orig")
 	assert(type(callback) == "function", "Bad callback")
 
-	-- register
-	do
-		local listeners = self._listeners[orig]
-		if not listeners then
-			listeners = {} :: { ListenerCallback }
-			self._listeners[orig] = listeners
-		end
-
-		table.insert(listeners, callback)
+	-- register in O(1) using an intrusive doubly-linked list so unregister is also O(1)
+	local list = self._listeners[orig]
+	if not list then
+		list = { head = nil, tail = nil }
+		self._listeners[orig] = list
 	end
+
+	local tail = list.tail
+	local node: ListenerNode = {
+		callback = callback,
+		prev = tail,
+		next = nil,
+		active = true,
+	}
+	if tail then
+		tail.next = node
+	else
+		list.head = node
+	end
+	list.tail = node
 
 	task.spawn(callback, self._lookup[orig])
 
 	-- Unregister
 	return function()
-		local listeners = self._listeners[orig]
-		if not listeners then
+		if not node.active then
 			return
 		end
+		node.active = false
 
-		local index = table.find(listeners, callback)
-		if index then
-			table.remove(listeners, index)
+		local prevNode = node.prev
+		local nextNode = node.next
+		if prevNode then
+			prevNode.next = nextNode
+		else
+			list.head = nextNode
+		end
+		if nextNode then
+			nextNode.prev = prevNode
+		else
+			list.tail = prevNode
+		end
+		node.prev = nil
+		node.next = nil
+
+		if list.head == nil and self._listeners[orig] == list then
+			self._listeners[orig] = nil
 		end
 	end
 end

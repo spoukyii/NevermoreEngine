@@ -8,6 +8,18 @@ local RunService = game:GetService("RunService")
 
 local ReplicationType = require(script.Parent.ReplicationType)
 
+local SHARED = ReplicationType.SHARED
+local CLIENT = ReplicationType.CLIENT
+local SERVER = ReplicationType.SERVER
+local PLUGIN = ReplicationType.PLUGIN
+
+local VALID_REPLICATION_TYPES: { [any]: true } = table.freeze({
+	[SHARED] = true,
+	[CLIENT] = true,
+	[SERVER] = true,
+	[PLUGIN] = true,
+})
+
 local ReplicationTypeUtils = {}
 
 --[=[
@@ -16,10 +28,7 @@ local ReplicationTypeUtils = {}
 	@return boolean
 ]=]
 function ReplicationTypeUtils.isReplicationType(replicationType: any): boolean
-	return replicationType == ReplicationType.SHARED
-		or replicationType == ReplicationType.CLIENT
-		or replicationType == ReplicationType.SERVER
-		or replicationType == ReplicationType.PLUGIN
+	return VALID_REPLICATION_TYPES[replicationType] == true
 end
 
 function ReplicationTypeUtils.getFolderReplicationType(
@@ -30,11 +39,11 @@ function ReplicationTypeUtils.getFolderReplicationType(
 	assert(type(ancestorReplicationType) == "string", "Bad ancestorReplicationType")
 
 	if folderName == "Shared" then
-		return ReplicationType.SHARED
+		return SHARED
 	elseif folderName == "Client" then
-		return ReplicationType.CLIENT
+		return CLIENT
 	elseif folderName == "Server" then
-		return ReplicationType.SERVER
+		return SERVER
 	else
 		return ancestorReplicationType
 	end
@@ -70,27 +79,19 @@ function ReplicationTypeUtils.isAllowed(
 	replicationType: ReplicationType.ReplicationType,
 	requestedReplicationType: ReplicationType.ReplicationType
 ): boolean
-	assert(ReplicationTypeUtils.isReplicationType(replicationType), "Bad replicationType")
-	assert(ReplicationTypeUtils.isReplicationType(requestedReplicationType), "Bad requestedReplicationType")
+	assert(VALID_REPLICATION_TYPES[replicationType], "Bad replicationType")
+	assert(VALID_REPLICATION_TYPES[requestedReplicationType], "Bad requestedReplicationType")
 
-	if requestedReplicationType == ReplicationType.PLUGIN then
+	if requestedReplicationType == PLUGIN then
 		return true
-	elseif requestedReplicationType == ReplicationType.SHARED then
+	elseif requestedReplicationType == SHARED then
 		-- NOTE: We could allow replication from shared in either direction...
 
-		return replicationType == ReplicationType.SHARED
-	elseif requestedReplicationType == ReplicationType.CLIENT then
-		if replicationType == ReplicationType.SERVER then
-			return false
-		end
-
-		return true
-	elseif requestedReplicationType == ReplicationType.SERVER then
-		if replicationType == ReplicationType.CLIENT then
-			return false
-		end
-
-		return true
+		return replicationType == SHARED
+	elseif requestedReplicationType == CLIENT then
+		return replicationType ~= SERVER
+	elseif requestedReplicationType == SERVER then
+		return replicationType ~= CLIENT
 	else
 		error("Unknown requestedReplicationType")
 	end

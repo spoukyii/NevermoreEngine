@@ -10,6 +10,29 @@ local EventHandlerUtils = {}
 -- The currently idle thread to run the next handler on
 local freeThreads = setmetatable({} :: { [string]: thread }, { __mode = "kv" })
 
+-- Separate call frame so handler arguments ("...") are popped from the coroutine
+-- stack before the runner loops back to coroutine.yield() and rests in freeThreads.
+local function callHandler<T...>(fn: (T...) -> (), ...: T...): ()
+	fn(...)
+end
+
+-- Coroutine runner keyed by memoryCategory. Both memoryCategory and selfThread are
+-- invariant for the lifetime of the thread, so EventHandlerUtils.fire only has to
+-- forward (callback, ...) across task.spawn / coroutine.yield.
+local function initializeThread(memoryCategory: string): ()
+	if memoryCategory == "" then
+		debug.setmemorycategory("signal_unknown")
+	else
+		debug.setmemorycategory(memoryCategory)
+	end
+
+	local selfThread = coroutine.running()
+	while true do
+		callHandler(coroutine.yield())
+		freeThreads[memoryCategory] = selfThread
+	end
+end
+
 -- Function which acquires the currently idle handler runner thread, runs the
 -- function fn on it, and then releases the thread, returning it to being the
 -- currently idle one.
@@ -19,29 +42,10 @@ function EventHandlerUtils._fireEvent<T...>(memoryCategory: string, fn: (T...) -
 	local acquiredRunnerThread = freeThreads[memoryCategory]
 	freeThreads[memoryCategory] = nil
 	fn(...)
-	-- The handler finished running, this runner thread is free again.
 	freeThreads[memoryCategory] = acquiredRunnerThread
 end
 
--- Coroutine runner that we create coroutines of. The coroutine can be
--- repeatedly resumed with functions to run followed by the argument to run
--- them with.
-function EventHandlerUtils._initializeThread(memoryCategory: string): ()
-	if memoryCategory == "" then
-		debug.setmemorycategory("signal_unknown")
-	else
-		debug.setmemorycategory(memoryCategory)
-	end
-
-	-- Note: We cannot use the initial set of arguments passed to
-	-- initializeThread for a call to the handler, because those
-	-- arguments would stay on the stack for the duration of the thread's
-	-- existence, temporarily leaking references. Without access to raw bytecode
-	-- there's no way for us to clear the "..." references from the stack.
-	while true do
-		EventHandlerUtils._fireEvent(coroutine.yield())
-	end
-end
+EventHandlerUtils._initializeThread = initializeThread
 
 --[=[
 	Safely fires an event in the given memory category we're in
@@ -50,12 +54,15 @@ function EventHandlerUtils.fire<T...>(memoryCategory: string, callback: (T...) -
 	assert(type(memoryCategory) == "string", "Bad memoryCategory")
 	assert(type(callback) == "function", "Bad callback")
 
-	if not freeThreads[memoryCategory] then
-		freeThreads[memoryCategory] = coroutine.create(EventHandlerUtils._initializeThread)
-		coroutine.resume(freeThreads[memoryCategory], memoryCategory)
+	local thread = freeThreads[memoryCategory]
+	if thread then
+		freeThreads[memoryCategory] = nil
+	else
+		thread = coroutine.create(initializeThread)
+		coroutine.resume(thread, memoryCategory)
 	end
 
-	task.spawn(freeThreads[memoryCategory], memoryCategory, callback, ...)
+	task.spawn(thread, callback, ...)
 end
 
 return EventHandlerUtils

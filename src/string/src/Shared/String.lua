@@ -13,9 +13,26 @@ local String = {}
 	@param pattern string? -- Defaults to whitespace
 	@return string
 ]=]
+local function isSpaceByte(b: number): boolean
+	return b == 32 or (b >= 9 and b <= 13)
+end
+
 function String.trim(str: string, pattern: string?): string
 	if pattern == nil then
-		return string.match(str, "^%s*(.-)%s*$") :: string
+		local len = #str
+		if len == 0 then
+			return ""
+		end
+		local first = string.byte(str, 1)
+		local last = string.byte(str, len)
+		if not isSpaceByte(first) and not isSpaceByte(last) then
+			return str
+		end
+		local from = string.match(str, "^%s*()") :: number
+		if from > len then
+			return ""
+		end
+		return string.match(str, ".*%S", from) :: string
 	else
 		-- When we find the first non space character defined by ^%s
 		-- we yank out anything in between that and the end of the string
@@ -93,10 +110,7 @@ end
 	@return number
 ]=]
 function String.checkNumOfCharacterInString(str: string, char: string): number
-	local count = 0
-	for _ in string.gmatch(str, char) do
-		count = count + 1
-	end
+	local _, count = string.gsub(str, char, "")
 	return count
 end
 
@@ -199,17 +213,19 @@ function String.addCommas(number: string | number, seperator: string?): string
 	else
 		strNumber = number
 	end
-	seperator = seperator or ","
-
-	assert(seperator ~= nil, "Typechecking requires assertion")
-
-	local index = -1
-
-	while index ~= 0 do
-		strNumber, index = string.gsub(strNumber, "^(-?%d+)(%d%d%d)", "%1" .. seperator .. "%2")
+	local sep = seperator or ","
+	local sign, intPart, rest = string.match(strNumber, "^(-?)(%d+)(.*)$")
+	if not intPart or #intPart <= 3 then
+		return strNumber
 	end
 
-	return strNumber
+	local rev = string.reverse(intPart)
+	local revSep = string.reverse(sep)
+	local grouped = string.gsub(rev, "(%d%d%d)", "%1" .. revSep)
+	if #intPart % 3 == 0 then
+		grouped = string.sub(grouped, 1, #grouped - #revSep)
+	end
+	return sign .. string.reverse(grouped) .. rest
 end
 
 return String

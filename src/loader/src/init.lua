@@ -31,14 +31,14 @@ function Loader.new(packages: Instance, replicationType: ReplicationType.Replica
 	assert(typeof(packages) == "Instance", "Bad packages")
 	assert(ReplicationTypeUtils.isReplicationType(replicationType), "Bad replicationType")
 
-	local self = setmetatable({}, Loader)
-
-	self._maid = Maid.new()
-
-	self._replicationType = assert(replicationType, "No replicationType")
-	self._packages = assert(packages, "No packages")
-
-	return self
+	-- Initialize _maid to false (not nil) so reading it on Loader.load instances
+	-- does not trigger Loader:__index, while avoiding allocating a Maid unless
+	-- a bootstrap method actually registers cleanup tasks.
+	return setmetatable({
+		_maid = false,
+		_replicationType = replicationType,
+		_packages = packages,
+	}, Loader)
 end
 
 function Loader.bootstrapGame(packages: Instance, options: LoaderOptions?)
@@ -134,17 +134,17 @@ function Loader.load(packagesOrModuleScript: Instance)
 end
 
 function Loader:__index(request)
-	if Loader[request] then
-		return Loader[request]
+	local member = Loader[request]
+	if member ~= nil then
+		return member
 	end
 
-	return self:_findDependency(request)
+	return Loader._findDependency(self, request)
 end
 
 function Loader:__call(request)
 	if type(request) == "string" then
-		local module = self:_findDependency(request)
-		return require(module)
+		return require(Loader._findDependency(self, request))
 	else
 		return require(request)
 	end
@@ -249,6 +249,15 @@ function Loader:_setupStudioFastPathAsync(
 	return scheduler
 end
 
+function Loader:_getMaid()
+	local maid = self._maid
+	if not maid then
+		maid = Maid.new()
+		self._maid = maid
+	end
+	return maid
+end
+
 function Loader:_setupClientReplicationAsync(
 	loaderOptions: LoaderOptionUtils.LoaderOptions,
 	previousScheduler: LoaderScheduler.LoaderScheduler?
@@ -256,17 +265,18 @@ function Loader:_setupClientReplicationAsync(
 	local scheduler = self:_createReplicationScheduler("client replication", loaderOptions, previousScheduler)
 	scheduler:YieldIfNeededAsync()
 
-	local copy = self._maid:Add(Instance.new("Folder"))
+	local maid = self:_getMaid()
+	local copy = maid:Add(Instance.new("Folder"))
 	copy.Name = self._packages.Name
 
 	local references = ReplicatorReferences.new()
-	local replicator = self._maid:Add(Replicator.new(references, scheduler))
+	local replicator = maid:Add(Replicator.new(references, scheduler))
 	replicator:SetTarget(copy)
 	replicator:ReplicateFromAsync(self._packages)
 
 	scheduler:YieldIfNeededAsync()
 
-	local loaderLinkCreator = self._maid:Add(LoaderLinkCreator.new(copy, references, true, scheduler))
+	local loaderLinkCreator = maid:Add(LoaderLinkCreator.new(copy, references, true, scheduler))
 	loaderLinkCreator:RenderAsync()
 
 	scheduler:YieldIfNeededAsync()
@@ -284,7 +294,7 @@ function Loader:_setupLoaderPopulationAsync(
 	local scheduler = LoaderScheduler.new("full loader", loaderOptions.bootstrapFrameBudget)
 	scheduler:RestartBudget()
 
-	local loaderLinkCreator = self._maid:Add(LoaderLinkCreator.new(root, nil, true, scheduler))
+	local loaderLinkCreator = self:_getMaid():Add(LoaderLinkCreator.new(root, nil, true, scheduler))
 	loaderLinkCreator:RenderAsync()
 
 	scheduler:YieldIfNeededAsync()
@@ -292,7 +302,10 @@ function Loader:_setupLoaderPopulationAsync(
 end
 
 function Loader:Destroy()
-	self._maid:DoCleaning()
+	local maid = self._maid
+	if maid then
+		maid:DoCleaning()
+	end
 	setmetatable(self, nil)
 end
 

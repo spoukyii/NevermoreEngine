@@ -35,23 +35,21 @@ function PackageTrackerProvider.AddPackageRoot(
 ): PackageTracker.PackageTracker
 	assert(typeof(instance) == "Instance", "Bad instance")
 
-	if self._packageTrackersRoots[instance] then
-		return self._packageTrackersRoots[instance]
+	local roots = self._packageTrackersRoots
+	local existing = roots[instance]
+	if existing then
+		return existing
 	end
 
-	local maid = Maid.new()
-
 	local packageTracker = PackageTracker.new(self :: any, instance)
-	maid:GiveTask(packageTracker)
-
-	self._packageTrackersRoots[instance] = packageTracker
-	self._maid[instance] = maid
+	roots[instance] = packageTracker
+	self._maid[instance] = packageTracker
 
 	packageTracker:StartTracking()
 
 	-- TODO: Provide cleanup mechanism
 
-	return self._packageTrackersRoots[instance]
+	return roots[instance]
 end
 
 function PackageTrackerProvider.FindPackageTracker(
@@ -60,13 +58,15 @@ function PackageTrackerProvider.FindPackageTracker(
 ): PackageTracker.PackageTracker?
 	assert(typeof(instance) == "Instance", "Bad instance")
 
-	local current = instance
+	local roots = self._packageTrackersRoots
+	local current: Instance? = instance
 	while current do
-		if self._packageTrackersRoots[current] then
-			return self._packageTrackersRoots[current]
+		local found = roots[current]
+		if found then
+			return found
 		end
 
-		current = current.Parent :: Instance
+		current = current.Parent
 	end
 
 	return nil

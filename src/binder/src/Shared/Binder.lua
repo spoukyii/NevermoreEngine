@@ -68,6 +68,7 @@ export type Binder<T> = typeof(setmetatable(
 		_pendingInstSet: { [Instance]: true },
 		_instToClass: { [Instance]: T },
 		_allClassSet: { [T]: true },
+		_classCount: number,
 		_maid: Maid.Maid,
 		_listeners: { [Instance]: { [any]: true } },
 		_classAddedSignal: Signal.Signal<T, Instance>?,
@@ -131,8 +132,13 @@ end
 	@return boolean true or false, whether or not it is a value
 ]=]
 function Binder.isBinder(value: any): boolean
-	return type(value) == "table"
-		and type(value.Start) == "function"
+	if type(value) ~= "table" then
+		return false
+	end
+	if getmetatable(value) == Binder then
+		return true
+	end
+	return type(value.Start) == "function"
 		and type(value.GetTag) == "function"
 		and type(value.GetConstructor) == "function"
 		and type(value.ObserveInstance) == "function"
@@ -165,6 +171,7 @@ function Binder:Init(...)
 
 	self._instToClass = {} -- [inst] = class
 	self._allClassSet = {} -- [class] = true
+	self._classCount = 0
 	self._pendingInstSet = {} -- [inst] = true
 
 	self._listeners = {} -- [inst] = callback
@@ -253,14 +260,12 @@ function Binder.Observe<T>(self: Binder<T>, instance: Instance): Observable.Obse
 	assert(typeof(instance) == "Instance", "Bad instance")
 
 	return Observable.new(function(sub)
-		local maid = Maid.new()
-
-		maid:GiveTask(self:ObserveInstance(instance, function(...)
+		local cleanup = self:ObserveInstance(instance, function(...)
 			sub:Fire(...)
-		end))
+		end)
 		sub:Fire(self:Get(instance))
 
-		return maid
+		return cleanup
 	end)
 end
 
@@ -282,12 +287,14 @@ function Binder.ObserveAllBrio<T>(self: Binder<T>): Observable.Observable<Brio.B
 
 		maid:GiveTask(self:GetClassAddedSignal():Connect(handleNewClass))
 
-		for _, item in self:GetAll() do
-			if not sub:IsPending() then
-				break
-			end
+		if self._classCount > 0 then
+			for _, item in self:GetAll() do
+				if not sub:IsPending() then
+					break
+				end
 
-			handleNewClass(item)
+				handleNewClass(item)
+			end
 		end
 
 		if sub:IsPending() then
@@ -310,23 +317,36 @@ function Binder.ObserveBrio<T>(self: Binder<T>, instance: Instance): Observable.
 	assert(typeof(instance) == "Instance", "Bad instance")
 
 	return Observable.new(function(sub)
-		local maid = Maid.new()
+		local lastBrio: Brio.Brio<T>? = nil
 
 		local function handleClassChanged(class)
 			if class then
 				local brio = Brio.new(class)
-				maid._lastBrio = brio
+				local previous = lastBrio
+				lastBrio = brio
+				if previous then
+					previous:Destroy()
+				end
 
 				sub:Fire(brio)
-			else
-				maid._lastBrio = nil
+			elseif lastBrio then
+				local previous = lastBrio
+				lastBrio = nil
+				previous:Destroy()
 			end
 		end
 
-		maid:GiveTask(self:ObserveInstance(instance, handleClassChanged))
+		local cleanup = self:ObserveInstance(instance, handleClassChanged)
 		handleClassChanged(self:Get(instance))
 
-		return maid
+		return function()
+			cleanup()
+			local previous = lastBrio
+			if previous then
+				lastBrio = nil
+				previous:Destroy()
+			end
+		end
 	end) :: any
 end
 
@@ -346,17 +366,23 @@ function Binder.ObserveInstance<T>(self: Binder<T>, inst: Instance, callback: (T
 	assert(typeof(inst) == "Instance", "Bad inst")
 	assert(type(callback) == "function", "Bad callback")
 
-	self._listeners[inst] = self._listeners[inst] or {}
-	self._listeners[inst][callback] = true
+	local allListeners = self._listeners
+	local listeners = allListeners[inst]
+	if not listeners then
+		listeners = {}
+		allListeners[inst] = listeners
+	end
+	listeners[callback] = true
 
 	return function()
-		if not self._listeners[inst] then
+		local current = allListeners[inst]
+		if not current then
 			return
 		end
 
-		self._listeners[inst][callback] = nil
-		if not next(self._listeners[inst]) then
-			self._listeners[inst] = nil
+		current[callback] = nil
+		if next(current) == nil then
+			allListeners[inst] = nil
 		end
 	end
 end
@@ -436,9 +462,16 @@ end
 	@return {T}
 ]=]
 function Binder.GetAll<T>(self: Binder<T>): { T }
-	local all = {}
+	local classCount = self._classCount
+	if classCount == 0 then
+		return {}
+	end
+
+	local all = table.create(classCount)
+	local count = 0
 	for class, _ in self._allClassSet do
-		all[#all + 1] = class
+		count += 1
+		all[count] = class
 	end
 	return all
 end
@@ -591,8 +624,13 @@ end
 	@return T?
 ]=]
 function Binder.Get<T>(self: Binder<T>, inst: Instance): T?
+	local class = self._instToClass[inst]
+	if class ~= nil then
+		return class
+	end
+
 	assert(typeof(inst) == "Instance", "Argument 'inst' is not an Instance")
-	return self._instToClass[inst]
+	return nil
 end
 
 --[=[
@@ -679,13 +717,33 @@ function Binder._add<T>(self: Binder<T>, inst: Instance)
 	self._pendingInstSet[inst] = true
 
 	local constructor: any = self._constructor
+	local args = self._args
+	local argCount = #args
 	local class: T
 	if type(constructor) == "function" then
-		class = constructor(inst, unpack(self._args))
+		if argCount == 0 then
+			class = constructor(inst)
+		elseif argCount == 1 then
+			class = constructor(inst, args[1])
+		else
+			class = constructor(inst, unpack(args, 1, argCount))
+		end
 	elseif constructor.Create then
-		class = constructor:Create(inst, unpack(self._args))
+		if argCount == 0 then
+			class = constructor:Create(inst)
+		elseif argCount == 1 then
+			class = constructor:Create(inst, args[1])
+		else
+			class = constructor:Create(inst, unpack(args, 1, argCount))
+		end
 	else
-		class = constructor.new(inst, unpack(self._args))
+		if argCount == 0 then
+			class = constructor.new(inst)
+		elseif argCount == 1 then
+			class = constructor.new(inst, args[1])
+		else
+			class = constructor.new(inst, unpack(args, 1, argCount))
+		end
 	end
 
 	if self._pendingInstSet[inst] ~= true then
@@ -713,6 +771,9 @@ function Binder._add<T>(self: Binder<T>, inst: Instance)
 	class = class or {} :: any
 
 	-- Add to state
+	if not self._allClassSet[class] then
+		self._classCount += 1
+	end
 	self._allClassSet[class] = true
 	self._instToClass[inst] = class
 
@@ -744,7 +805,10 @@ function Binder._remove<T>(self: Binder<T>, inst: Instance)
 
 	-- Clean up state
 	self._instToClass[inst] = nil
-	self._allClassSet[class] = nil
+	if self._allClassSet[class] then
+		self._allClassSet[class] = nil
+		self._classCount -= 1
+	end
 
 	-- Fire listener here
 	local listeners = self._listeners[inst]

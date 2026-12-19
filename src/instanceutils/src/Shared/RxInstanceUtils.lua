@@ -73,9 +73,8 @@ function RxInstanceUtils.observeFirstAncestorBrio(
 	assert(type(className) == "string", "Bad className")
 
 	return Observable.new(function(sub)
-		local maid = Maid.new()
-
 		local lastFound: Instance? = nil
+		local currentBrio: any = nil
 		local function handleAncestryChanged()
 			local found = instance:FindFirstAncestorWhichIsA(className)
 
@@ -83,19 +82,34 @@ function RxInstanceUtils.observeFirstAncestorBrio(
 				if found ~= lastFound then
 					lastFound = found
 					local brio = Brio.new(found)
-					maid._current = brio
+					local prev = currentBrio
+					currentBrio = brio
+					if prev then
+						prev:Kill()
+					end
 					sub:Fire(brio)
 				end
 			elseif lastFound then
-				maid._current = nil
 				lastFound = nil
+				local prev = currentBrio
+				currentBrio = nil
+				if prev then
+					prev:Kill()
+				end
 			end
 		end
 
-		maid:GiveTask(instance.AncestryChanged:Connect(handleAncestryChanged))
+		local conn = instance.AncestryChanged:Connect(handleAncestryChanged)
 		handleAncestryChanged()
 
-		return maid
+		return function()
+			conn:Disconnect()
+			local prev = currentBrio
+			if prev then
+				currentBrio = nil
+				prev:Kill()
+			end
+		end
 	end) :: any
 end
 
@@ -158,8 +172,8 @@ function RxInstanceUtils.observePropertyBrio(
 	assert(type(predicate) == "function" or predicate == nil, "Bad predicate")
 
 	return Observable.new(function(sub)
-		local maid = Maid.new()
 		local lastValue = UNSET_VALUE
+		local lastBrio: any = nil
 
 		local function handlePropertyChanged()
 			local propertyValue = (instance :: any)[propertyName]
@@ -172,23 +186,37 @@ function RxInstanceUtils.observePropertyBrio(
 
 				if not predicate or predicate(propertyValue) then
 					local brio = Brio.new((instance :: any)[propertyName])
-
-					maid._lastBrio = brio
+					local prev = lastBrio
+					lastBrio = brio
+					if prev then
+						prev:Kill()
+					end
 
 					-- The above line can cause us to be overwritten so make sure before firing.
-					if maid._lastBrio == brio then
+					if lastBrio == brio then
 						sub:Fire(brio)
 					end
 				else
-					maid._lastBrio = nil
+					local prev = lastBrio
+					if prev then
+						lastBrio = nil
+						prev:Kill()
+					end
 				end
 			end
 		end
 
-		maid:GiveTask(instance:GetPropertyChangedSignal(propertyName):Connect(handlePropertyChanged))
+		local conn = instance:GetPropertyChangedSignal(propertyName):Connect(handlePropertyChanged)
 		handlePropertyChanged()
 
-		return maid
+		return function()
+			conn:Disconnect()
+			local prev = lastBrio
+			if prev then
+				lastBrio = nil
+				prev:Kill()
+			end
+		end
 	end) :: any
 end
 
@@ -211,18 +239,21 @@ function RxInstanceUtils.observeLastNamedChildBrio(
 	name: string
 ): Observable.Observable<Brio.Brio<Instance>>
 	assert(typeof(parent) == "Instance", "Bad parent")
-	assert(type(className) == "string" or type(className) == "function", "Bad className")
+	local isStringClass = type(className) == "string"
+	assert(isStringClass or type(className) == "function", "Bad className")
 	assert(type(name) == "string", "Bad name")
 
-	local predicate = RxInstanceUtils._toPredicate(className)
+	local predicate: Rx.Predicate<Instance>? = if isStringClass then nil else className :: Rx.Predicate<Instance>
+	local classNameStr: string = if isStringClass then className :: string else ""
 
 	return Observable.new(function(sub)
-		local topMaid = Maid.new()
-		local validChildren = {}
-		local lastEmittedChild = UNSET_VALUE
+		local nameConns: { [Instance]: RBXScriptConnection }? = nil
+		local singleMatch: Instance? = nil
+		local validChildren: { [Instance]: true }? = nil
+		local lastEmittedChild: any = UNSET_VALUE
+		local lastBrio: any = nil
 
-		local function emit()
-			local current = next(validChildren)
+		local function emit(current: Instance?)
 			if current == lastEmittedChild then
 				return
 			end
@@ -230,49 +261,115 @@ function RxInstanceUtils.observeLastNamedChildBrio(
 			lastEmittedChild = current
 			if current ~= nil then
 				local brio = Brio.new(current)
-				topMaid._lastBrio = brio
+				local prev = lastBrio
+				lastBrio = brio
+				if prev then
+					prev:Kill()
+				end
 				sub:Fire(brio)
 			else
-				topMaid._lastBrio = nil
+				local prev = lastBrio
+				if prev then
+					lastBrio = nil
+					prev:Kill()
+				end
+			end
+		end
+
+		local function addMatch(child: Instance)
+			if validChildren then
+				validChildren[child] = true
+				emit(next(validChildren))
+			elseif singleMatch == nil or singleMatch == child then
+				singleMatch = child
+				emit(child)
+			else
+				validChildren = {
+					[singleMatch] = true,
+					[child] = true,
+				}
+				singleMatch = nil
+				emit(next(validChildren))
+			end
+		end
+
+		local function removeMatch(child: Instance)
+			if validChildren then
+				validChildren[child] = nil
+				if lastEmittedChild == child then
+					emit(next(validChildren))
+				end
+			elseif singleMatch == child then
+				singleMatch = nil
+				if lastEmittedChild == child then
+					emit(nil)
+				end
 			end
 		end
 
 		local function handleChild(child: Instance)
-			if not predicate(child) then
+			if predicate then
+				if not predicate(child) then
+					return
+				end
+			elseif not child:IsA(classNameStr) then
 				return
 			end
 
-			local function handleNameChanged()
+			local conn = child:GetPropertyChangedSignal("Name"):Connect(function()
 				if child.Name == name then
-					validChildren[child] = true
-					emit()
+					addMatch(child)
 				else
-					validChildren[child] = nil
-
-					if lastEmittedChild == child then
-						emit()
-					end
+					removeMatch(child)
 				end
+			end)
+			if not nameConns then
+				nameConns = { [child] = conn }
+			else
+				local prev = nameConns[child]
+				if prev then
+					prev:Disconnect()
+				end
+				nameConns[child] = conn
 			end
 
-			topMaid[child] = child:GetPropertyChangedSignal("Name"):Connect(handleNameChanged)
-			handleNameChanged()
+			if child.Name == name then
+				addMatch(child)
+			end
 		end
 
-		topMaid:GiveTask(parent.ChildAdded:Connect(handleChild))
-		topMaid:GiveTask(parent.ChildRemoved:Connect(function(child)
-			topMaid[child] = nil
-			validChildren[child] = nil
-			if lastEmittedChild == child then
-				emit()
+		local addedConn = parent.ChildAdded:Connect(handleChild)
+		local removedConn = parent.ChildRemoved:Connect(function(child)
+			if nameConns then
+				local conn = nameConns[child]
+				if conn then
+					nameConns[child] = nil
+					conn:Disconnect()
+				end
 			end
-		end))
+			removeMatch(child)
+		end)
 
 		for _, child in parent:GetChildren() do
 			handleChild(child)
 		end
 
-		return topMaid
+		return function()
+			addedConn:Disconnect()
+			removedConn:Disconnect()
+			if nameConns then
+				local conns = nameConns
+				nameConns = nil
+				for _, conn in conns do
+					conn:Disconnect()
+				end
+			end
+			local prev = lastBrio
+			if prev then
+				lastBrio = nil
+				prev:Kill()
+			end
+		end
 	end) :: any
 end
 
@@ -360,26 +457,50 @@ function RxInstanceUtils.observeChildrenBrio(
 	assert(type(predicate) == "function" or predicate == nil, "Bad predicate")
 
 	return Observable.new(function(sub)
-		local maid = Maid.new()
+		local brios: { [Instance]: any }? = nil
 
 		local function handleChild(child: Instance)
 			if not predicate or predicate(child) then
 				local value = Brio.new(child)
-				maid[child] = value
+				if not brios then
+					brios = { [child] = value }
+				else
+					local prev = brios[child]
+					brios[child] = value
+					if prev then
+						prev:Kill()
+					end
+				end
 				sub:Fire(value)
 			end
 		end
 
-		maid:GiveTask(parent.ChildAdded:Connect(handleChild))
-		maid:GiveTask(parent.ChildRemoved:Connect(function(child)
-			maid[child] = nil
-		end))
+		local addedConn = parent.ChildAdded:Connect(handleChild)
+		local removedConn = parent.ChildRemoved:Connect(function(child)
+			if brios then
+				local prev = brios[child]
+				if prev then
+					brios[child] = nil
+					prev:Kill()
+				end
+			end
+		end)
 
 		for _, child in parent:GetChildren() do
 			handleChild(child)
 		end
 
-		return maid
+		return function()
+			addedConn:Disconnect()
+			removedConn:Disconnect()
+			if brios then
+				local map = brios
+				brios = nil
+				for _, brio in map do
+					brio:Kill()
+				end
+			end
+		end
 	end) :: any
 end
 

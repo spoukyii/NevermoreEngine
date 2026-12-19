@@ -17,8 +17,9 @@ export type Map<Key, Value> = { [Key]: Value }
 	@return table -- parameter table
 ]=]
 function Table.append<T>(target: Array<T>, source: Array<T>): Array<T>
-	for _, value in source do
-		target[#target + 1] = value
+	local sourceLen = #source
+	if sourceLen > 0 then
+		table.move(source, 1, sourceLen, #target + 1, target)
 	end
 
 	return target
@@ -46,9 +47,10 @@ end
 	@return table
 ]=]
 function Table.reverse<T>(orig: Array<T>): Array<T>
-	local new = {}
-	for i = #orig, 1, -1 do
-		table.insert(new, orig[i])
+	local n = #orig
+	local new = table.create(n)
+	for i = 1, n do
+		new[i] = orig[n - i + 1]
 	end
 	return new
 end
@@ -89,12 +91,14 @@ end
 	@return table
 ]=]
 function Table.mergeLists<T, U>(orig: Array<T>, new: Array<U>): Array<T | U>
-	local _table: Array<T | U> = {}
-	for _, val in orig do
-		table.insert(_table, val)
+	local n1 = #orig
+	local n2 = #new
+	local _table: Array<T | U> = table.create(n1 + n2)
+	if n1 > 0 then
+		table.move(orig, 1, n1, 1, _table :: any)
 	end
-	for _, val in new do
-		table.insert(_table, val)
+	if n2 > 0 then
+		table.move(new, 1, n2, n1 + 1, _table :: any)
 	end
 	return _table
 end
@@ -160,21 +164,28 @@ Table.copy = table.clone
 	@return table -- Result
 ]=]
 function Table.deepCopy<T>(target: T, _deepCopyContext: any?): T
-	local context = _deepCopyContext or {}
-	if context[target] then
-		return context[target]
-	end
-
-	if type(target) == "table" then
-		local new = {}
-		context[target] = new
-		for index, value in target do
-			new[Table.deepCopy(index, context)] = Table.deepCopy(value, context)
-		end
-		return setmetatable(new, Table.deepCopy(getmetatable(target), context) :: any) :: any
-	else
+	if type(target) ~= "table" then
 		return target
 	end
+
+	local context = _deepCopyContext or {}
+	local cached = context[target]
+	if cached ~= nil then
+		return cached
+	end
+
+	local new = {}
+	context[target] = new
+	for index, value in target do
+		local copiedKey = if type(index) == "table" then Table.deepCopy(index, context) else index
+		local copiedValue = if type(value) == "table" then Table.deepCopy(value, context) else value
+		new[copiedKey] = copiedValue
+	end
+	local mt = getmetatable(target :: any)
+	if mt ~= nil then
+		return setmetatable(new, Table.deepCopy(mt, context) :: any) :: any
+	end
+	return new :: any
 end
 
 --[=[
@@ -221,19 +232,25 @@ end
 	@param output string? -- Output string, used recursively
 	@return string -- The table in string form
 ]=]
-function Table.stringify<Key, Value>(_table: Map<Key, Value>, indent: number?, output: string?): string
-	local result = output or tostring(_table)
-	local stringIndent = indent or 0
+local function stringifyInto<Key, Value>(_table: Map<Key, Value>, indent: number, parts: { string })
+	local prefix = "\n" .. string.rep("  ", indent)
+	local count = #parts
 	for key, value in _table do
-		local formattedText = "\n" .. string.rep("  ", stringIndent) .. tostring(key) .. ": "
+		count += 1
+		parts[count] = prefix .. tostring(key) .. ": "
 		if type(value) == "table" then
-			result = result .. formattedText
-			result = Table.stringify(value, stringIndent + 1, result)
+			stringifyInto(value :: any, indent + 1, parts)
+			count = #parts
 		else
-			result = result .. formattedText .. tostring(value)
+			parts[count] = parts[count] .. tostring(value)
 		end
 	end
-	return result
+end
+
+function Table.stringify<Key, Value>(_table: Map<Key, Value>, indent: number?, output: string?): string
+	local parts = { output or tostring(_table) }
+	stringifyInto(_table, indent or 0, parts)
+	return table.concat(parts)
 end
 
 --[=[
@@ -291,8 +308,8 @@ function Table.deepEquivalent(target, source): boolean
 			end
 		end
 
-		for key, value in source do
-			if not Table.deepEquivalent(value, target[key]) then
+		for key, _ in source do
+			if target[key] == nil then
 				return false
 			end
 		end
@@ -315,12 +332,11 @@ end
 ]=]
 function Table.take<T>(source: Array<T>, count: number): Array<T>
 	local n = math.min(#source, count)
-	local newTable = table.create(n)
-
-	for i = 1, n do
-		newTable[i] = source[i]
+	if n <= 0 then
+		return {}
 	end
-
+	local newTable = table.create(n)
+	table.move(source, 1, n, 1, newTable)
 	return newTable
 end
 

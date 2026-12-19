@@ -57,6 +57,7 @@ export type Octree<T> = typeof(setmetatable(
 		_maxRegionSize: { number },
 		_maxDepth: number,
 		_regionHashMap: { [number]: any },
+		_regionCount: number,
 	},
 	{} :: typeof({ __index = Octree })
 ))
@@ -72,6 +73,7 @@ function Octree.new<T>(): Octree<T>
 	self._maxRegionSize = { 512, 512, 512 } -- these should all be the same number
 	self._maxDepth = 4
 	self._regionHashMap = {} -- [hash] = region
+	self._regionCount = 0
 
 	return self
 end
@@ -185,25 +187,69 @@ function Octree.KNearestNeighborsSearch<T>(
 
 	local px, py, pz = position.X, position.Y, position.Z
 	local objects, nodeDistances2 = self:_radiusSearch(px, py, pz, radius)
-
-	local sortable = {}
-	for index, dist2 in nodeDistances2 do
-		table.insert(sortable, {
-			dist2 = dist2,
-			index = index,
-		})
+	local total = #nodeDistances2
+	local limit = math.min(total, k)
+	if limit <= 0 then
+		return {}, {}
+	end
+	if limit == 1 then
+		local bestIdx = 1
+		local bestDist = nodeDistances2[1]
+		for index = 2, total do
+			local d = nodeDistances2[index]
+			if d < bestDist then
+				bestDist = d
+				bestIdx = index
+			end
+		end
+		return { objects[bestIdx] }, { bestDist }
+	end
+	if limit <= 32 and limit * 4 < total then
+		-- Zero-wrapper partial selection into sorted parallel arrays of size `limit`.
+		local knearest = table.create(limit)
+		local knearestDist2 = table.create(limit)
+		local count = 0
+		for index = 1, total do
+			local d = nodeDistances2[index]
+			if count < limit then
+				local pos = count
+				while pos > 0 and d < knearestDist2[pos] do
+					knearestDist2[pos + 1] = knearestDist2[pos]
+					knearest[pos + 1] = knearest[pos]
+					pos -= 1
+				end
+				knearestDist2[pos + 1] = d
+				knearest[pos + 1] = objects[index]
+				count += 1
+			elseif d < knearestDist2[limit] then
+				local pos = limit - 1
+				while pos > 0 and d < knearestDist2[pos] do
+					knearestDist2[pos + 1] = knearestDist2[pos]
+					knearest[pos + 1] = knearest[pos]
+					pos -= 1
+				end
+				knearestDist2[pos + 1] = d
+				knearest[pos + 1] = objects[index]
+			end
+		end
+		return knearest, knearestDist2
 	end
 
-	table.sort(sortable, function(a, b)
-		return a.dist2 < b.dist2
+	local indices = table.create(total)
+	for index = 1, total do
+		indices[index] = index
+	end
+
+	table.sort(indices, function(a, b)
+		return nodeDistances2[a] < nodeDistances2[b]
 	end)
 
-	local knearest = {}
-	local knearestDist2 = {}
-	for i = 1, math.min(#sortable, k) do
-		local sorted = sortable[i]
-		knearestDist2[#knearestDist2 + 1] = sorted.dist2
-		knearest[#knearest + 1] = objects[sorted.index]
+	local knearest = table.create(limit)
+	local knearestDist2 = table.create(limit)
+	for i = 1, limit do
+		local idx = indices[i]
+		knearestDist2[i] = nodeDistances2[idx]
+		knearest[i] = objects[idx]
 	end
 
 	return knearest, knearestDist2
@@ -234,15 +280,58 @@ function Octree._radiusSearch<T>(self: Octree<T>, px: number, py: number, pz: nu
 
 	local diameter = self._maxRegionSize[1]
 	local searchRadiusSquared = OctreeRegionUtils.getSearchRadiusSquared(radius, diameter, EPSILON)
+	local regionHashMap = self._regionHashMap
+	local maxDepth = self._maxDepth
 
-	for _, regionList in self._regionHashMap do
+	if radius >= 0 and diameter > 0 then
+		local invDiameter = 1 / diameter
+		local padded = radius + EPSILON
+		local minCx = math.floor((px - padded) * invDiameter + 0.5)
+		local maxCx = math.floor((px + padded) * invDiameter + 0.5)
+		local minCy = math.floor((py - padded) * invDiameter + 0.5)
+		local maxCy = math.floor((py + padded) * invDiameter + 0.5)
+		local minCz = math.floor((pz - padded) * invDiameter + 0.5)
+		local maxCz = math.floor((pz + padded) * invDiameter + 0.5)
+		local cellCount = (maxCx - minCx + 1) * (maxCy - minCy + 1) * (maxCz - minCz + 1)
+		if cellCount <= self._regionCount then
+			local getNeighbors = OctreeRegionUtils.getNeighborsWithinRadius
+			for cx = minCx, maxCx do
+				local rpx = diameter * cx
+				local ox = px - rpx
+				local ox2 = ox * ox
+				local hx = cx * 73856093
+				for cy = minCy, maxCy do
+					local rpy = diameter * cy
+					local oy = py - rpy
+					local oxy2 = ox2 + oy * oy
+					local hxy = hx + cy * 19351301
+					for cz = minCz, maxCz do
+						local regionList = regionHashMap[hxy + cz * 83492791]
+						if regionList then
+							local rpz = diameter * cz
+							for _, region in regionList do
+								local rpos = region.position
+								if rpos[1] == rpx and rpos[2] == rpy and rpos[3] == rpz then
+									local oz = pz - rpz
+									if oxy2 + oz * oz <= searchRadiusSquared then
+										getNeighbors(region, radius, px, py, pz, objectsFound, nodeDistances2, maxDepth)
+									end
+									break
+								end
+							end
+						end
+					end
+				end
+			end
+			return objectsFound, nodeDistances2
+		end
+	end
+
+	for _, regionList in regionHashMap do
 		for _, region in regionList do
 			local rpos = region.position
-			local rpx, rpy, rpz = rpos[1], rpos[2], rpos[3]
-			local ox, oy, oz = px - rpx, py - rpy, pz - rpz
-			local dist2 = ox * ox + oy * oy + oz * oz
-
-			if dist2 <= searchRadiusSquared then
+			local ox, oy, oz = px - rpos[1], py - rpos[2], pz - rpos[3]
+			if ox * ox + oy * oy + oz * oz <= searchRadiusSquared then
 				OctreeRegionUtils.getNeighborsWithinRadius(
 					region,
 					radius,
@@ -251,7 +340,7 @@ function Octree._radiusSearch<T>(self: Octree<T>, px: number, py: number, pz: nu
 					pz,
 					objectsFound,
 					nodeDistances2,
-					self._maxDepth
+					maxDepth
 				)
 			end
 		end
@@ -270,7 +359,16 @@ function Octree._getOrCreateRegion<T>(
 	py: number,
 	pz: number
 ): OctreeRegionUtils.OctreeRegion<T>
-	return OctreeRegionUtils.getOrCreateRegion(self._regionHashMap, self._maxRegionSize, px, py, pz)
+	local cx, cy, cz = OctreeRegionUtils.getTopLevelRegionCellIndex(self._maxRegionSize, px, py, pz)
+	local hash = OctreeRegionUtils.getTopLevelRegionHash(cx, cy, cz)
+	local existingList = self._regionHashMap[hash]
+	local prevLen = if existingList then #existingList else 0
+	local region = OctreeRegionUtils.getOrCreateRegion(self._regionHashMap, self._maxRegionSize, px, py, pz)
+	local newList = self._regionHashMap[hash]
+	if newList and #newList > prevLen then
+		self._regionCount += 1
+	end
+	return region
 end
 
 return Octree

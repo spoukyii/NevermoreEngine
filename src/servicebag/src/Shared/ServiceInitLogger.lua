@@ -12,7 +12,10 @@ ServiceInitLogger.__index = ServiceInitLogger
 type LogEntry = {
 	name: string,
 	children: { LogEntry },
-	log: string?,
+	indent: number,
+	timeUsed: number?,
+	internalTimeUsed: number?,
+	descendantCount: number?,
 }
 
 export type ServiceInitLogger = typeof(setmetatable(
@@ -36,6 +39,7 @@ function ServiceInitLogger.new(action: string): ServiceInitLogger
 	self._rootNode = {
 		name = "ROOT",
 		children = {},
+		indent = 0,
 	} :: LogEntry
 	self._stack = { self._rootNode }
 	self._totalTimeUsed = 0
@@ -61,52 +65,63 @@ function ServiceInitLogger.StartInitClock(self: ServiceInitLogger, serviceName: 
 	local entry: LogEntry = {
 		name = serviceName,
 		children = {},
-		log = string.format("%s%sService is not loaded", string.rep("  ", initialIndent), serviceName),
+		indent = initialIndent,
 	}
-	table.insert(parent.children, entry)
-	table.insert(self._stack, entry)
+	parent.children[#parent.children + 1] = entry
+	local stack = self._stack
+	stack[#stack + 1] = entry
 
 	return function()
-		for i = #self._stack, 1, -1 do
-			if self._stack[i] == entry then
-				table.remove(self._stack, i)
-				break
+		local top = #stack
+		if stack[top] == entry then
+			stack[top] = nil
+		else
+			for i = top - 1, 1, -1 do
+				if stack[i] == entry then
+					table.remove(stack, i)
+					break
+				end
 			end
 		end
 
 		local timeUsed = (os.clock() - startTime)
 		local otherServiceTime = self._totalTimeUsed - initialTotalTimeUsed
 		local internalTimeUsed = timeUsed - otherServiceTime
-		local totalServices = self._totalServices - initialTotalServices - 1
 
 		self._totalTimeUsed = self._totalTimeUsed + internalTimeUsed
 		self._initIndent = self._initIndent - 1
 
-		if math.abs(internalTimeUsed - timeUsed) <= EPSILON then
-			entry.log = string.format(
-				"%sService %s %s in %0.2f ms",
-				string.rep("  ", initialIndent),
-				serviceName,
-				self._action,
-				1000 * internalTimeUsed
-			)
-		else
-			entry.log = string.format(
-				"%sService %s %s in %0.2f ms (%0.2f ms total for %d descendants)",
-				string.rep("  ", initialIndent),
-				serviceName,
-				self._action,
-				1000 * internalTimeUsed,
-				1000 * timeUsed,
-				totalServices
-			)
-		end
+		entry.timeUsed = timeUsed
+		entry.internalTimeUsed = internalTimeUsed
+		entry.descendantCount = self._totalServices - initialTotalServices - 1
+	end
+end
+
+local function formatEntry(action: string, node: LogEntry): string
+	local prefix = string.rep("  ", node.indent)
+	local internalTimeUsed = node.internalTimeUsed
+	local timeUsed = node.timeUsed
+	if internalTimeUsed == nil or timeUsed == nil then
+		return string.format("%s%sService is not loaded", prefix, node.name)
+	elseif math.abs(internalTimeUsed - timeUsed) <= EPSILON then
+		return string.format("%sService %s %s in %0.2f ms", prefix, node.name, action, 1000 * internalTimeUsed)
+	else
+		return string.format(
+			"%sService %s %s in %0.2f ms (%0.2f ms total for %d descendants)",
+			prefix,
+			node.name,
+			action,
+			1000 * internalTimeUsed,
+			1000 * timeUsed,
+			node.descendantCount or 0
+		)
 	end
 end
 
 function ServiceInitLogger.Print(self: ServiceInitLogger)
+	local action = self._action
 	local function recurse(node: LogEntry)
-		print(node.log)
+		print(formatEntry(action, node))
 		for _, childNode in node.children do
 			recurse(childNode)
 		end

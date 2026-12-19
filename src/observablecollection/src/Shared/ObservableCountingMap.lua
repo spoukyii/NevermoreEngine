@@ -19,6 +19,8 @@ local ObservableCountingMap = {}
 ObservableCountingMap.ClassName = "ObservableCountingMap"
 ObservableCountingMap.__index = ObservableCountingMap
 
+local function EMPTY_FUNCTION() end
+
 export type ObservableCountingMap<T> = typeof(setmetatable(
 	{} :: {
 		--[=[
@@ -54,6 +56,7 @@ export type ObservableCountingMap<T> = typeof(setmetatable(
 
 		_maid: Maid.Maid,
 		_map: { [T]: number },
+		_totalKeyCount: number,
 		_keySubTable: any, -- ObservableSubscriptionTable.ObservableSubscriptionTable<number>,
 		_totalKeyCountValue: ValueObject.ValueObject<number>,
 	},
@@ -69,6 +72,7 @@ function ObservableCountingMap.new<T>(): ObservableCountingMap<T>
 
 	self._maid = Maid.new()
 	self._map = {}
+	self._totalKeyCount = 0
 
 	self._totalKeyCountValue = self._maid:Add(ValueObject.new(0, "number"))
 	self._keySubTable = self._maid:Add(ObservableSubscriptionTable.new())
@@ -105,7 +109,7 @@ end
 ]=]
 function ObservableCountingMap.ObserveKeysList<T>(self: ObservableCountingMap<T>): Observable.Observable<{ T }>
 	return self:_observeDerivedDataStructureFromKeys(function()
-		local list: { T } = table.create(self._totalKeyCountValue.Value)
+		local list: { T } = table.create(self._totalKeyCount)
 
 		for key, _ in self._map do
 			table.insert(list, key)
@@ -184,10 +188,12 @@ function ObservableCountingMap.ObservePairsBrio<T>(
 		maid:GiveTask(self.KeyChanged:Connect(handleValue))
 
 		-- Walk a snapshot: inserting keys during a table walk can skip existing ones
-		for key in table.clone(self._map) do
-			local value = self._map[key]
-			if value ~= nil and not emittedKeys[key] then
-				handleValue(key, value)
+		if next(self._map) ~= nil then
+			for key in table.clone(self._map) do
+				local value = self._map[key]
+				if value ~= nil and not emittedKeys[key] then
+					handleValue(key, value)
+				end
 			end
 		end
 
@@ -241,9 +247,11 @@ function ObservableCountingMap.ObserveKeysBrio<T>(self: ObservableCountingMap<T>
 		end))
 
 		-- Walk a snapshot: inserting keys during a table walk can skip existing ones
-		for key in table.clone(self._map) do
-			if self._map[key] ~= nil then
-				handleItem(key)
+		if next(self._map) ~= nil then
+			for key in table.clone(self._map) do
+				if self._map[key] ~= nil then
+					handleItem(key)
+				end
 			end
 		end
 
@@ -284,7 +292,7 @@ end
 	@return number
 ]=]
 function ObservableCountingMap.GetTotalKeyCount<T>(self: ObservableCountingMap<T>): number
-	return self._totalKeyCountValue.Value
+	return self._totalKeyCount
 end
 
 ObservableCountingMap.__len = ObservableCountingMap.GetTotalKeyCount
@@ -310,7 +318,7 @@ function ObservableCountingMap.Set<T>(self: ObservableCountingMap<T>, key: T, am
 	elseif current > amount then
 		return self:Add(key, current - amount)
 	else
-		return function() end
+		return EMPTY_FUNCTION
 	end
 end
 
@@ -326,7 +334,7 @@ function ObservableCountingMap.Add<T>(self: ObservableCountingMap<T>, key: T, am
 
 	local change: number = amount or 1
 	if change == 0 then
-		return function() end
+		return EMPTY_FUNCTION
 	end
 
 	local oldValue = self._map[key]
@@ -339,9 +347,11 @@ function ObservableCountingMap.Add<T>(self: ObservableCountingMap<T>, key: T, am
 
 			-- Fire events. The backing ValueObject may already be destroyed when a stored removal
 			-- callback fires during this map's own teardown, in which case its Value reads nil.
-			local totalKeyCount = self._totalKeyCountValue.Value
-			if totalKeyCount ~= nil then
-				self._totalKeyCountValue.Value = totalKeyCount - 1
+			local count = self._totalKeyCount - 1
+			self._totalKeyCount = count
+			local countValue = self._totalKeyCountValue
+			if rawget(countValue :: any, "_value") ~= nil then
+				countValue.Value = count
 			end
 
 			if self.Destroy then
@@ -363,9 +373,11 @@ function ObservableCountingMap.Add<T>(self: ObservableCountingMap<T>, key: T, am
 		self._map[key] = change
 
 		-- Fire events (see the removal branch for why Value may read nil here)
-		local totalKeyCount = self._totalKeyCountValue.Value
-		if totalKeyCount ~= nil then
-			self._totalKeyCountValue.Value = totalKeyCount + 1
+		local count = self._totalKeyCount + 1
+		self._totalKeyCount = count
+		local countValue = self._totalKeyCountValue
+		if rawget(countValue :: any, "_value") ~= nil then
+			countValue.Value = count
 		end
 
 		if self.Destroy then
